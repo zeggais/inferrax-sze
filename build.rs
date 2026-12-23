@@ -16,6 +16,7 @@ fn main() {
     println!("cargo::rerun-if-changed=native/swiglu.inc");
     println!("cargo::rerun-if-changed=native/quant.inc");
     println!("cargo::rerun-if-changed=native/dflash2.inc");
+    println!("cargo::rerun-if-changed=native/muse_glimmer.inc");
     println!("cargo::rerun-if-changed=native/prefill.inc");
     println!("cargo::rerun-if-changed=native/mistral5.inc");
     println!("cargo::rerun-if-changed=native/qwen35.inc");

@@ -56,10 +56,14 @@ ln -s "${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}/models--mlx-com
 For the local OpenAI-compatible API, run this command in place of `chat`.
 
 ```bash
-./target/release/inferrax serve scratch/Muse-Glimmer-1.5 --shared-cache-mib 14336 --expert-cache-mib 0 --thinking low --cc 1 --port 18086 --plain
+./target/release/inferrax serve scratch/Muse-Glimmer-1.5 --shared-cache-mib 14336 --expert-cache-mib 0 --thinking low --kv-cache fp32 --cc 1 --port 18086 --plain
 ```
 
-Muse uses Metal for the quantized projections and SwiGLU. Rust computes attention and maintains an FP32 KV cache. The default context is 8,192 tokens. Local layers keep 2,048 tokens and global layers keep the entire prefix. The 14 GiB shared cache fits the text projections of this checkpoint. The first request loads them, so keep the process running between prompts.
+With the settings above, Inferrax loads the 4-bit text projections directly into shared Metal buffers on the first request. Keep the process running to reuse the weights. Metal runs all 52 layers in one command buffer per batch of up to 128 tokens. Batches of 16 or more tokens use FP16 inputs and FP32 accumulation for projections. Rounding can change the selected token when scores are close.
+
+The default context is 8,192 tokens. Global layers retain the full prefix and local layers attend to the last 2,048 tokens. The FP32 KV cache can reuse a matching prefix while all required positions remain available. In chat, `/clear` resets the history and KV cache while keeping the weights loaded.
+
+The fast path requires the native 4-bit checkpoint above, at least 14 GiB of shared cache, supported Metal kernels and a context limit of at most 8,192. Other configurations use Rust attention with Metal projections. To compare the two paths on the local checkpoint, run `cargo test --release --locked --lib muse_glimmer::tests::resident_matches_reference -- --ignored --nocapture`.
 
 This implementation supports greedy text inference. It follows the [Muse 1.5 chat template](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit/blob/1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607/chat_template.jinja) and returns the final user-facing message. The token budget includes reasoning. Both `--thinking low` and `--thinking off` select the lowest strength. Use `generate` for raw completions. Image, video, tool calls and speculative decoding are unsupported for Muse.
 
