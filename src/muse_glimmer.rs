@@ -1,14 +1,22 @@
 //! Muse Glimmer 1.5 text decoder for MLX-VLM checkpoints.
-//! Metal handles batched projections and SwiGLU. Each layer owns its causal KV history.
+//! With resident 4-bit weights the entire transformer runs on Metal. Smaller
+//! caches use the reference path with Rust attention and Metal projections.
+use crate::linear::{NativeProjection, Slab};
 use crate::{
     Checkpoint,
     qwen::{self, Mlp, dim, dot, rms, rotate, sigmoid, softmax, width},
 };
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    ffi::{c_char, c_void},
+    sync::Arc,
+};
 
 const MODEL: &str = "language_model.model";
 
 pub(crate) struct MuseGlimmer {
+    pub(crate) limit: usize,
+    resident: Option<Resident>,
     layers: Vec<Layer>,
     attention: Attention,
     post_eps: f32,
@@ -49,7 +57,7 @@ fn normalize(x: &mut [f32], eps: f32) {
 }
 
 impl MuseGlimmer {
-    pub(crate) fn new(c: &Checkpoint) -> Result<Self, String> {
+    pub(crate) fn new(c: &Checkpoint, limit: usize) -> Result<Self, String> {
         let cfg = c.text();
         let positive = |name: &str| {
             cfg[name]
@@ -107,6 +115,8 @@ impl MuseGlimmer {
             });
         }
         Ok(Self {
+            limit,
+            resident: None,
             layers,
             attention,
             post_eps: positive("post_norm_eps")?,
@@ -123,6 +133,27 @@ impl MuseGlimmer {
     }
 
     pub(crate) fn forward_chunk(
+        &mut self,
+        c: &Checkpoint,
+        tokens: &[u32],
+        pos: usize,
+    ) -> Result<Vec<f32>, String> {
+        if pos == 0 {
+            self.resident = Resident::new(self, c)?;
+        }
+        if let Some(gpu) = &mut self.resident {
+            let mut last = gpu.forward(c, tokens, pos, &self.attention, self.post_eps)?;
+            rms(&mut last, &self.final_norm, self.attention.eps, 0.);
+            return Ok(last);
+        }
+        self.forward_reference(c, tokens, pos)
+    }
+
+    pub(crate) fn can_rewind(&self, pos: usize) -> bool {
+        self.resident.as_ref().is_some_and(|gpu| pos > 0 && pos >= gpu.rewind_floor)
+    }
+
+    fn forward_reference(
         &mut self,
         c: &Checkpoint,
         tokens: &[u32],
@@ -251,9 +282,245 @@ impl Attention {
     }
 }
 
+// Two 64-row GEMM blocks fit in the shared Metal staging buffer.
+const TILE: usize = 128;
+
+// A ring can replay the prefix at any position whose causal window is still intact.
+// The first overwritten slot permanently advances this lower bound, even after a rewind.
+fn rewind_floor(end: usize, window: usize, slots: usize) -> usize {
+    if end > slots { end - slots + window } else { 0 }
+}
+
+#[repr(C)]
+struct MetalLayer {
+    jobs: [NativeProjection; 8],
+    norms: [*mut c_void; 4],
+    kv: *mut c_void,
+    window: u32,
+    slots: u32,
+    theta: f32,
+}
+
+unsafe extern "C" {
+    fn emlx_muse_forward(
+        handle: *mut c_void,
+        layers: *const MetalLayer,
+        n: usize,
+        input: *const f32,
+        last: *mut f32,
+        pos: u32,
+        m: u32,
+        eps: f32,
+        post_eps: f32,
+        scale: f32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
+}
+
+struct Resident {
+    checkpoint: (u64, u64),
+    rewind_floor: usize,
+    layers: Vec<MetalLayer>,
+    // The KV buffers are sequence-private. The checkpoint owns the projection and norm buffers.
+    _kv: Vec<Arc<Slab>>,
+}
+
+impl Resident {
+    fn new(model: &MuseGlimmer, c: &Checkpoint) -> Result<Option<Self>, String> {
+        let a = &model.attention;
+        if (a.heads, a.kv_heads, a.d, model.final_norm.len()) != (32, 2, 128, 6656)
+            || model.limit > 8192
+            || c.shared_budget() < 14 << 30
+            || !c.supports_resident_projections()
+            || c.target_quant().is_some()
+            || model.layers.iter().any(|l| l.mlp.is_routed())
+            || !c.gpu()?.prefill_supported()
+        {
+            return Ok(None);
+        }
+        let mut layers = Vec::new();
+        let mut buffers = Vec::new();
+        for l in &model.layers {
+            if crate::interrupted() {
+                return Err("interrupted".into());
+            }
+            let mut jobs = [NativeProjection::zeroed(); 8];
+            for (dst, (name, cols, rows)) in jobs.iter_mut().zip([
+                ("self_attn.q_proj", 6656, 4096),
+                ("self_attn.k_proj", 6656, 256),
+                ("self_attn.v_proj", 6656, 256),
+                ("self_attn.gate_proj", 6656, 4096),
+                ("self_attn.o_proj", 4096, 6656),
+                ("mlp.gate_proj", 6656, 19968),
+                ("mlp.up_proj", 6656, 19968),
+                ("mlp.down_proj", 19968, 6656),
+            ]) {
+                let w = c.projection_matrix(&format!("{}.{name}", l.base), None)?;
+                if (w.width, w.rows) != (cols, rows)
+                    || w.packed.is_none()
+                    || !w.affine.is_some_and(|q| q.lane_packed(cols))
+                {
+                    return Ok(None);
+                }
+                *dst = NativeProjection::matrix(&w)?;
+            }
+            let mut norms = [std::ptr::null_mut(); 4];
+            for (dst, name) in
+                norms.iter_mut().zip(["input", "post_attention", "pre_feedforward", "post_feedforward"])
+            {
+                let Some(buf) = c.cached_f32_buffer(&format!("{}.{name}_layernorm.weight", l.base))? else {
+                    return Ok(None);
+                };
+                if buf.bytes != 6656 * size_of::<f32>() {
+                    return Ok(None);
+                }
+                *dst = buf.handle.as_ptr();
+            }
+            // Write the entire tile before attention. Reserve an extra tile so the
+            // last append cannot evict a key needed by the first query.
+            let window = l.cache.window.min(model.limit);
+            let slots = (window + TILE).min(model.limit);
+            let Some(kv) = c.gpu()?.alloc_slab(slots * 512 * size_of::<f32>()) else {
+                return Ok(None);
+            };
+            layers.push(MetalLayer {
+                jobs,
+                norms,
+                kv: kv.handle_ptr(),
+                theta: l.cache.theta,
+                window: window as u32,
+                slots: slots as u32,
+            });
+            buffers.push(kv);
+        }
+        Ok(Some(Self { checkpoint: c.shared_identity(), rewind_floor: 0, layers, _kv: buffers }))
+    }
+
+    fn forward(
+        &mut self,
+        c: &Checkpoint,
+        tokens: &[u32],
+        mut pos: usize,
+        a: &Attention,
+        post_eps: f32,
+    ) -> Result<Vec<f32>, String> {
+        if c.shared_identity() != self.checkpoint {
+            return Err("Muse Glimmer checkpoint cache changed during decoding".into());
+        }
+        let mut last = vec![0.; 6656];
+        let mut input = Vec::with_capacity(tokens.len().min(TILE) * 6656);
+        for tile in tokens.chunks(TILE) {
+            if crate::interrupted() {
+                return Err("interrupted".into());
+            }
+            input.clear();
+            for &id in tile {
+                let start = input.len();
+                c.row_into("language_model.model.embed_tokens", id as usize, &mut input)?;
+                let row = &mut input[start..];
+                width("embed_tokens", row, 6656)?;
+                normalize(row, a.eps);
+            }
+            let mut error = [0u8; 4096];
+            // SAFETY: the decoder borrows its immutable checkpoint for its lifetime.
+            // new() checked all matrix/norm widths and owns the KV rings. The caller
+            // bounds pos + tile.len() by the context limit. The bridge waits before returning.
+            let ok = unsafe {
+                emlx_muse_forward(
+                    c.gpu()?.handle_ptr(),
+                    self.layers.as_ptr(),
+                    self.layers.len(),
+                    input.as_ptr(),
+                    last.as_mut_ptr(),
+                    pos as u32,
+                    tile.len() as u32,
+                    a.eps,
+                    post_eps,
+                    a.scale * (a.d as f32).sqrt(),
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            if !ok {
+                return Err(crate::metal_error(&error));
+            }
+            pos += tile.len();
+        }
+        for layer in &self.layers {
+            self.rewind_floor =
+                self.rewind_floor.max(rewind_floor(pos, layer.window as usize, layer.slots as usize));
+        }
+        Ok(last)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewind_requires_an_intact_causal_window() {
+        assert_eq!(rewind_floor(8192, 8192, 8192), 0);
+        assert_eq!(rewind_floor(2048 + TILE, 2048, 2048 + TILE), 0);
+        assert_eq!(rewind_floor(2048 + TILE + 1, 2048, 2048 + TILE), 2049);
+        assert_eq!(rewind_floor(4000, 2048, 2048 + TILE), 4000 - TILE);
+    }
+
+    #[test]
+    #[ignore = "requires the Muse Glimmer MLX 4-bit checkpoint and 16 GiB of available memory"]
+    fn resident_matches_reference() {
+        // SAFETY: the local checkpoint must stay immutable while this test runs.
+        let mut c = unsafe { Checkpoint::open(std::path::Path::new("scratch/Muse-Glimmer-1.5")) }.unwrap();
+        c.set_shared_cache_bytes(14 << 30);
+        let mut gpu = MuseGlimmer::new(&c, 8192).unwrap();
+        let mut reference = MuseGlimmer::new(&c, 8192).unwrap();
+        let compare = |x: &[f32], y: &[f32]| {
+            assert_eq!(x.len(), y.len());
+            let squared_error: f64 =
+                x.iter().zip(y).map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2)).sum();
+            let norm: f64 = y.iter().map(|&v| f64::from(v).powi(2)).sum();
+            let relative_error = (squared_error / norm).sqrt();
+            eprintln!("relative L2 error {relative_error}");
+            assert!(relative_error < 0.01);
+        };
+        // Include both the single-row FP32 kernel and batched FP16 inputs.
+        let tokens =
+            [954, 7963, 323, 11698, 373, 13796, 26, 589, 7963, 323, 26049, 373, 30827, 26, 589, 7963, 323];
+        for (pos, chunk) in [(0, &tokens[..]), (tokens.len(), &tokens[3..4])] {
+            let before = c.metal_waits();
+            let x = gpu.forward_chunk(&c, chunk, pos).unwrap();
+            assert!(gpu.resident.is_some());
+            assert_eq!(c.metal_waits() - before, 1);
+            let y = reference.forward_reference(&c, chunk, pos).unwrap();
+            let mut a = c.linear("language_model.lm_head", &x).unwrap();
+            let mut b = c.linear("language_model.lm_head", &y).unwrap();
+            gpu.scale_logits(&mut a);
+            reference.scale_logits(&mut b);
+            compare(&a, &b);
+            assert_eq!(crate::decoder::greedy_token(&a).unwrap(), crate::decoder::greedy_token(&b).unwrap());
+        }
+        // Force a physical wrap inside the final query's seven-key window.
+        let mut gpu = MuseGlimmer::new(&c, 512).unwrap();
+        let mut reference = MuseGlimmer::new(&c, 512).unwrap();
+        for model in [&mut gpu, &mut reference] {
+            model.layers.truncate(2);
+            model.layers[0].cache.window = 7;
+        }
+        let ids = tokens.into_iter().cycle().take(TILE + 10).collect::<Vec<_>>();
+        let x = gpu.forward_chunk(&c, &ids, 0).unwrap();
+        let y = reference.forward_reference(&c, &ids, 0).unwrap();
+        compare(&x, &y);
+        assert!(!gpu.can_rewind(9));
+        assert!(gpu.can_rewind(10));
+        let x = gpu.forward_chunk(&c, &ids[10..11], 10).unwrap();
+        let mut reference = MuseGlimmer::new(&c, 512).unwrap();
+        reference.layers.truncate(2);
+        reference.layers[0].cache.window = 7;
+        let y = reference.forward_reference(&c, &ids[..11], 0).unwrap();
+        compare(&x, &y);
+        assert!(!gpu.can_rewind(9));
+    }
 
     #[test]
     fn grouped_heads_share_values_and_only_local_layers_evict() {

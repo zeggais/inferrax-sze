@@ -390,6 +390,15 @@ impl<'a> Scheduler<'a> {
                     }
                     continue;
                 }
+                // A KV-only model can reuse a matching prefix even if the chat
+                // template strips reasoning. Keep one input to produce fresh logits.
+                let reuse = lcp.min(tokens.len() - 1);
+                if e.decoder.can_rewind_kv(reuse) {
+                    if best.is_none_or(|(_, bl, _)| reuse > bl) {
+                        best = Some((idx, reuse, None));
+                    }
+                    continue;
+                }
                 // 2) Deepest checkpoint snapshot rollback: handles stripped reasoning,
                 //    reformatted tool calls, mutated/stripped multimodal attachments, or
                 //    shared system+tools prefixes across turns/branches.
@@ -406,11 +415,13 @@ impl<'a> Scheduler<'a> {
                     }
                 }
             }
-            if let Some((idx, _, rewind_snap)) = best {
+            if let Some((idx, snap_pos, rewind_snap)) = best {
                 if let Some(mut entry) = self.prefix_cache.remove(idx) {
-                    if let Some(sidx) = rewind_snap {
-                        let snap_pos = entry.snapshots[sidx].pos();
-                        let ok = entry.decoder.restore_prompt_snapshot(&entry.snapshots[sidx]);
+                    if snap_pos < entry.tokens.len() || rewind_snap.is_some() {
+                        let ok = match rewind_snap {
+                            Some(sidx) => entry.decoder.restore_prompt_snapshot(&entry.snapshots[sidx]),
+                            None => entry.decoder.rewind_kv(snap_pos),
+                        };
                         if ok {
                             entry.tokens.truncate(snap_pos);
                             entry.image_keys.retain(|k| k.start + k.n_tokens <= snap_pos);

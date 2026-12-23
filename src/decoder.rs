@@ -98,12 +98,14 @@ impl Checkpoint {
                 State::Qwen35(Qwen35::new(self)?)
             }
             "qwen4_moe_text" => State::Qwen4(Qwen4::new(self)?),
-            "muse_glimmer_text" => State::MuseGlimmer(MuseGlimmer::new(self)?),
+            "muse_glimmer_text" => {
+                State::MuseGlimmer(MuseGlimmer::new(self, max_model_len.unwrap_or(model_max.min(8192)))?)
+            }
             "mistral_large5" => State::Mistral5(Mistral5::new(self)?),
             _ => return Err(format!("unsupported text model_type: {kind}")),
         };
         let limit = match &mut state {
-            State::MuseGlimmer(_) => max_model_len.unwrap_or(model_max.min(8192)),
+            State::MuseGlimmer(s) => s.limit,
             State::Qwen35(_) => max_model_len.unwrap_or(model_max),
             State::Qwen4(s) => {
                 if let Some(req) = max_model_len {
@@ -142,6 +144,18 @@ impl Decoder<'_> {
 
     /// Number of processed tokens if this decoder's state is valid (`None` after a failure).
     pub fn position(&self) -> Option<usize> { self.position }
+
+    /// KV-only decoders can rewind without saving a copy at each prompt boundary.
+    pub(crate) fn can_rewind_kv(&self, pos: usize) -> bool {
+        self.position.is_some_and(|end| pos <= end)
+            && matches!(&self.state, State::MuseGlimmer(s) if s.can_rewind(pos))
+    }
+
+    pub(crate) fn rewind_kv(&mut self, pos: usize) -> bool {
+        if !self.can_rewind_kv(pos) { return false; }
+        self.position = Some(pos);
+        true
+    }
 
     /// Snapshot only the fixed-size recurrent/convolution states at the current position
     /// so PrefixCache can rewind to a prompt boundary if the next turn mutates or strips
