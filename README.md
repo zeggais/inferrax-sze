@@ -40,6 +40,29 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8085 ANTHROPIC_API_KEY=local claude
 
 ---
 
+## Muse Glimmer 1.5 on an M3 Pro with 36 GiB
+
+Use the [MLX 4-bit checkpoint](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit/tree/1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607) and the Hugging Face CLI (`hf`). The four SafeTensors files take about 19.5 GB on disk. The link under `scratch` points to the local download.
+
+```bash
+cargo build --release --locked
+hf download mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit --revision 1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607
+mkdir -p scratch
+ln -s "${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}/models--mlx-community--Muse-Glimmer-1.5-30B-MLX-4bit/snapshots/1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607" scratch/Muse-Glimmer-1.5
+
+./target/release/inferrax chat scratch/Muse-Glimmer-1.5 --shared-cache-mib 14336 --expert-cache-mib 0 --thinking low
+```
+
+For the local OpenAI-compatible API, run this command in place of `chat`.
+
+```bash
+./target/release/inferrax serve scratch/Muse-Glimmer-1.5 --shared-cache-mib 14336 --expert-cache-mib 0 --thinking low --cc 1 --port 18086 --plain
+```
+
+Muse uses Metal for the quantized projections and SwiGLU. Rust computes attention and maintains an FP32 KV cache. The default context is 8,192 tokens. Local layers keep 2,048 tokens and global layers keep the entire prefix. The 14 GiB shared cache fits the text projections of this checkpoint. The first request loads them, so keep the process running between prompts.
+
+This implementation supports greedy text inference. It follows the [Muse 1.5 chat template](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit/blob/1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607/chat_template.jinja) and returns the final user-facing message. The token budget includes reasoning. Both `--thinking low` and `--thinking off` select the lowest strength. Use `generate` for raw completions. Image, video, tool calls and speculative decoding are unsupported for Muse.
+
 ## The idea: bounded selective MoE residency + Metal 4.1
 
 Conventional local runtimes load or `mmap`-fault the entire model into unified memory. On a 95B-A7B MoE checkpoint (`46.55 GiB` on disk, 512 routed experts per layer), full-model loading takes **42.6 GiB** in Apple MLX — overflowing 32–36 GiB Pro Macs and adding **+5.2 GiB** of macOS swap even on a 64 GiB M5 Max.
@@ -145,6 +168,7 @@ By default, tiny routers/gates, wide-residual `mix_weight`, `.mtp.` layers, rout
 
 | Architecture | Execution path | Context & speculation |
 | --- | --- | --- |
+| **Muse Glimmer 1.5 30B** (`muse_glimmer_text`) | Dense SwiGLU, gated grouped-query attention, MLX 4-bit | 8,192 tokens by default, greedy text decoding |
 | **Mistral Large 5** (`mistral_large5`) | Metal 4.1 NAX prefill & decode: 3-stream wide residual, multi-step GDP, sparse-indexer MQA, clamped squared-ReLU shortcut MoE | Up to **131,072** tokens (DSA sparse indexer); native **MTP** |
 | **Qwen4 MoE** (`qwen4_moe_text`) | 4-stream hyperconnections, sharded n-gram PLE, hybrid GatedDeltaNet + GQA, routed/shared MoE | Up to **65,536+** tokens; **DFlash2** (`mxfp4`/`int4`/`int8`/`bf16`) |
 | **Qwen3.5 / Qwen3-Next** (`qwen3_5*`, `qwen3_next`) | Metal 4.1 single-CB execution + Walsh-Hadamard 2-bit NAX prefill (Prism Bonsai 27B) | 64-layer dense 2-bit & hybrid MoE fixtures |
