@@ -1398,8 +1398,14 @@ kernel void gqa_flash(constant AttentionShape &s [[buffer(0)]],
     float m_prev = -INFINITY;
     float l_sum = 0.0f;
 
-    for (uint tile_start = 0; tile_start < length; tile_start += 256) {
-        uint tile_len = min(256u, length - tile_start);
+    // Muse (gate 3) stores FP32 KV in a ring. Split tiles at the physical
+    // wrap boundary while keeping the same causal softmax accumulator.
+    uint first = s.gate == 3u && length > s.conv ? length - s.conv : 0u;
+    for (uint t = first; t < length;) {
+        uint tile_start = s.gate == 3u ? t % s.dv : t;
+        uint tile_len = min(256u, length - t);
+        if (s.gate == 3u) tile_len = min(tile_len, s.dv - tile_start);
+        t += tile_len;
         for (uint j = sg; j < tile_len; j += 8) {
             ulong base = (ulong)(tile_start + j) * kv_stride + k_base;
             float sum = 0.0f;

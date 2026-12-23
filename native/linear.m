@@ -58,6 +58,7 @@ enum { Dense, Affine, SwiGlu, ExpertGrid, DeltaConv, DeltaPrepare, DeltaUpdate, 
        GqaPrepareMrope,
        QsaPrepareQkMrope,
        QsaPoolBlocksMrope,
+       MuseNorm, MusePrepare,
        HcUpMix,
        AffineLanes = HcUpMix + 8,
        AffineLanesK4 = AffineLanes + 12,
@@ -287,7 +288,7 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                              @"dflash_attn", @"dflash_attn_128", @"dflash_attn_128_q4", @"dflash_topk_tiles", @"dflash_topk_merge",
                              @"affine_lanes_k8", @"affine_multi_k8_r1", @"affine_byte_k8",
                              @"qsa_prepare_qk", @"qsa_pool_blocks", @"qsa_score_blocks", @"qsa_topk_blocks", @"gqa_qsa_sparse_attn",
-                             @"gqa_prepare_mrope", @"qsa_prepare_qk_mrope", @"qsa_pool_blocks_mrope"};
+                             @"gqa_prepare_mrope", @"qsa_prepare_qk_mrope", @"qsa_pool_blocks_mrope", @"muse_norm", @"muse_prepare"};
         _Static_assert(sizeof(names) / sizeof(*names) == HcUpMix, "missing Metal pipeline");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineLanes - HcUpMix, "missing hc up mix tile");
         _Static_assert(sizeof(LaneTiles) / sizeof(*LaneTiles) == AffineLanesK4 - AffineLanes, "missing lane tile");
@@ -1658,5 +1659,6 @@ void emlx_memory_stats(void *handle, uint64_t *phys_cur, uint64_t *phys_peak,
 #include "quant.inc"
 #include "dflash2.inc"
 #include "prefill.inc"
+#include "muse_glimmer.inc"
 #include "mistral5.inc"
 #include "qwen35.inc"
