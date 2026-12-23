@@ -197,12 +197,7 @@ impl ChatFormatter {
     }
 
     pub fn template_name(&self) -> &'static str {
-        match self.0.kind {
-            TemplateKind::Qwen4 => "qwen4",
-            TemplateKind::ChatMl => "chatml",
-            TemplateKind::Mistral => "mistral",
-            TemplateKind::Raw => "raw",
-        }
+        self.0.kind.name()
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -224,7 +219,7 @@ impl ChatFormatter {
             })
             .collect();
         let (ids, think_close, _) = self.0.render_chat(&msgs, &[], effort, &RenderOptions::default())?;
-        Ok((ids, ChatStream(StreamParser::new("cli".into(), Vec::new(), think_close, true))))
+        Ok((ids, ChatStream(StreamParser::new("cli".into(), Vec::new(), think_close, Some(self.0.kind)))))
     }
 }
 
@@ -266,8 +261,21 @@ impl ChatStream {
 enum TemplateKind {
     Qwen4,
     ChatMl,
+    MuseGlimmer,
     Mistral,
     Raw,
+}
+
+impl TemplateKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Qwen4 => "qwen4",
+            Self::ChatMl => "chatml",
+            Self::MuseGlimmer => "muse_glimmer",
+            Self::Mistral => "mistral",
+            Self::Raw => "raw",
+        }
+    }
 }
 
 struct ChatTokenizer {
@@ -326,7 +334,14 @@ impl ChatTokenizer {
         let mistral_tool_results_open = tokenizer.token_to_id("[TOOL_RESULTS]");
         let mistral_tool_results_close = tokenizer.token_to_id("[/TOOL_RESULTS]");
 
-        let kind = if (model_type.starts_with("qwen4") || model_type.starts_with("qwen3_5"))
+        let kind = if model_type == "muse_glimmer_text" {
+            for marker in ["<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"] {
+                if tokenizer.token_to_id(marker).is_none() {
+                    return Err(format!("missing Muse Glimmer token {marker}"));
+                }
+            }
+            TemplateKind::MuseGlimmer
+        } else if (model_type.starts_with("qwen4") || model_type.starts_with("qwen3_5"))
             && im_start.is_some()
             && im_end.is_some()
             && think_open.is_some()
@@ -497,7 +512,20 @@ impl ChatTokenizer {
         let mut boundaries = Vec::new();
         let mut spans = Vec::new();
         let initial_think_close: Option<&'static str>;
+        // Preserve the existing medium-to-high mapping for other templates.
+        let effort = if effort == "medium" && self.kind != TemplateKind::MuseGlimmer {
+            "high"
+        } else {
+            effort
+        };
         match self.kind {
+            TemplateKind::MuseGlimmer => {
+                if !effective_tools.is_empty() || !images.is_empty() {
+                    return Err("Muse Glimmer supports text chat only".into());
+                }
+                ids = self.encode_plain(&muse_prompt(messages, effort, &extra_sys)?)?;
+                initial_think_close = None;
+            }
             TemplateKind::Qwen4 => {
                 let im_s = self.im_start.unwrap();
                 let im_e = self.im_end.unwrap();
@@ -811,6 +839,82 @@ struct ChatMessage {
     tool_calls: Vec<ToolCall>,
 }
 
+// Text-only Muse Glimmer 1.5 chat_template.jinja, without the optional current date.
+fn muse_prompt(messages: &[ChatMessage], effort: &str, extra_sys: &str) -> Result<String, String> {
+    fn escape(text: &str) -> String {
+        text.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+    }
+
+    let strength = match effort {
+        "off" | "low" => 8, // Muse has no zero-reasoning setting.
+        "medium" => 32,
+        "high" => 256,
+        "xhigh" => 512,
+        _ => return Err(format!("unsupported Muse Glimmer reasoning effort {effort}")),
+    };
+    let mut prompt = String::from(
+        "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28."
+    );
+    let (instructions, messages) = match messages {
+        [first, rest @ ..] if matches!(first.role.as_str(), "system" | "developer") => (escape(&first.content)
+            .replace("Reasoning effort", "Reasoning strength")
+            .replace("Reasoning Effort", "Reasoning Strength")
+            .replace("reasoning effort", "reasoning strength")
+            .replace("REASONING EFFORT", "REASONING STRENGTH"), rest),
+        _ => (String::new(), messages),
+    };
+    if !instructions.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&instructions);
+    }
+    if !extra_sys.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&escape(extra_sys.trim_start()));
+    }
+    if !instructions.to_ascii_lowercase().contains("reasoning strength:") {
+        prompt.push_str(&format!("\n\nReasoning strength: {strength}."));
+    }
+    prompt.push_str(concat!(
+        "\n\nUse the appropriate recipient for each message:\n\n",
+        "- \"self\": private reasoning and tool planning.\n",
+        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n",
+        "\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>"
+    ));
+    for msg in messages {
+        if !msg.tool_calls.is_empty() || msg.role == "tool" {
+            return Err("Muse Glimmer does not support tool calls".into());
+        }
+        let role = match msg.role.as_str() {
+            "user" | "system" | "developer" => msg.role.as_str(),
+            "assistant" => {
+                if !msg.reasoning.is_empty() {
+                    prompt.push_str("<|start|>assistant to=self<|message|>");
+                    prompt.push_str(&escape(&msg.reasoning));
+                    prompt.push_str("<|eom|>");
+                    if msg.content.is_empty() {
+                        continue;
+                    }
+                }
+                "assistant to=user"
+            }
+            role => return Err(format!("unsupported Muse Glimmer role {role}")),
+        };
+        prompt.push_str(&format!("<|start|>{role}<|message|>{}<|eot|>", escape(&msg.content)));
+    }
+    prompt.push_str("<|start|>assistant");
+    Ok(prompt)
+}
+
+// Generation starts just after the assistant role. Keep incomplete headers, self
+// and commentary messages out of both the response and user stop-string matching.
+fn muse_answer(decoded: &str) -> &str {
+    decoded.split("<|eom|>").find_map(|msg| {
+        msg.strip_prefix("<|start|>assistant").unwrap_or(msg)
+            .strip_prefix(" to=user<|message|>")
+    }).unwrap_or_default()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ToolSpec {
     name: String,
@@ -1088,7 +1192,7 @@ struct StreamParser {
     mode: ParseMode,
     think_close: &'static str,
     tool_buf: String,
-    parse_tags: bool,
+    template: Option<TemplateKind>,
     call_seq: u64,
     req_tag: String,
 }
@@ -1106,7 +1210,7 @@ impl StreamParser {
         req_tag: String,
         stop_sequences: Vec<String>,
         initial_think_close: Option<&'static str>,
-        parse_tags: bool,
+        template: Option<TemplateKind>,
     ) -> Self {
         Self {
             all_ids: Vec::new(),
@@ -1124,10 +1228,18 @@ impl StreamParser {
             },
             think_close: initial_think_close.unwrap_or("</think>"),
             tool_buf: String::new(),
-            parse_tags,
+            template,
             call_seq: 0,
             req_tag,
         }
+    }
+
+    fn decoded_text(&self, tok: &ChatTokenizer) -> Result<String, String> {
+        let decoded = tok.decode_ids(&self.all_ids)?;
+        if self.template == Some(TemplateKind::MuseGlimmer) {
+            return Ok(muse_answer(&decoded).to_owned());
+        }
+        Ok(decoded)
     }
 
     fn next_call_id(&mut self) -> String {
@@ -1142,7 +1254,7 @@ impl StreamParser {
         out: &mut Vec<OutputChunk>,
     ) -> Result<bool, String> {
         self.all_ids.push(id);
-        let decoded = tok.decode_ids(&self.all_ids)?;
+        let decoded = self.decoded_text(tok)?;
         if decoded.len() > self.emitted_bytes {
             let delta = &decoded[self.emitted_bytes..];
             // Hold back trailing U+FFFD replacement bytes until the next token finishes UTF-8.
@@ -1167,7 +1279,7 @@ impl StreamParser {
 
     fn finish(&mut self, tok: &ChatTokenizer, out: &mut Vec<OutputChunk>) -> Result<(), String> {
         if !self.all_ids.is_empty() {
-            let decoded = tok.decode_ids(&self.all_ids)?;
+            let decoded = self.decoded_text(tok)?;
             if decoded.len() > self.emitted_bytes {
                 self.pending_text.push_str(&decoded[self.emitted_bytes..]);
                 self.emitted_bytes = decoded.len();
@@ -1217,7 +1329,7 @@ impl StreamParser {
     }
 
     fn process_segment(&mut self, text: &str, eof: bool, out: &mut Vec<OutputChunk>) {
-        if !self.parse_tags {
+        if matches!(self.template, None | Some(TemplateKind::MuseGlimmer)) {
             if !text.is_empty() {
                 out.push(OutputChunk::Text(text.to_owned()));
             }
@@ -2200,12 +2312,7 @@ impl Server {
     }
 
     pub fn template_name(&self) -> &'static str {
-        match self.shared.tokenizer.kind {
-            TemplateKind::Qwen4 => "qwen4",
-            TemplateKind::ChatMl => "chatml",
-            TemplateKind::Mistral => "mistral",
-            TemplateKind::Raw => "raw",
-        }
+        self.shared.tokenizer.kind.name()
     }
 
     /// Run the HTTP accept loop until [`shutdown_handle`](Self::shutdown_handle) is set.
@@ -2466,16 +2573,25 @@ fn anthropic_error(stream: &mut TcpStream, status: u16, reason: &str, err_type: 
 fn model_card_json(state: &SharedState, id: &str) -> Value {
     let supports_thinking = matches!(
         state.tokenizer.kind,
-        TemplateKind::Qwen4 | TemplateKind::Mistral
+        TemplateKind::Qwen4 | TemplateKind::Mistral | TemplateKind::MuseGlimmer
     );
-    build_model_card_with_vision(
+    let mut card = build_model_card_with_vision(
         id,
         state.created_unix,
         state.max_model_len,
         supports_thinking,
         &state.config.default_thinking,
         state.vision_config.is_some(),
-    )
+    );
+    if state.tokenizer.kind == TemplateKind::MuseGlimmer {
+        card["capabilities"]["tool_use"] = json!(false);
+        card["capabilities"]["function_calling"] = json!(false);
+        card["capabilities"]["trained_for_tool_use"] = json!(false);
+        if let Some(params) = card["supported_parameters"].as_array_mut() {
+            params.retain(|p| p != "tools" && p != "tool_choice" && p != "include_reasoning");
+        }
+    }
+    card
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2630,12 +2746,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") | ("GET", "/") => {
             let st = state.stats.lock().map(|g| g.clone()).unwrap_or_default();
-            let template = match state.tokenizer.kind {
-                TemplateKind::Qwen4 => "qwen4",
-                TemplateKind::ChatMl => "chatml",
-                TemplateKind::Mistral => "mistral",
-                TemplateKind::Raw => "raw",
-            };
+            let template = state.tokenizer.kind.name();
             write_json_response(
                 &mut stream,
                 200,
@@ -3218,7 +3329,8 @@ fn normalize_effort(eff: &str) -> Option<&'static str> {
     match eff.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "disabled" | "false" => Some("off"),
         "low" | "minimal" => Some("low"),
-        "medium" | "high" | "enabled" | "auto" | "adaptive" | "true" => Some("high"),
+        "medium" => Some("medium"),
+        "high" | "enabled" | "auto" | "adaptive" | "true" => Some("high"),
         "xhigh" | "max" => Some("xhigh"),
         _ => None,
     }
@@ -3512,7 +3624,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         }
     };
     let cached_tokens = cache_lookup.cached_tokens;
-    let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true);
+    let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, Some(state.tokenizer.kind));
     let created = unix_now();
 
     if do_stream {
@@ -3932,7 +4044,7 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
         }
     };
     let cached_tokens = cache_lookup.cached_tokens;
-    let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, None, false);
+    let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, None, None);
     let created = unix_now();
 
     if do_stream {
@@ -4467,7 +4579,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         }
     };
     let cached_tokens = cache_lookup.cached_tokens;
-    let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true);
+    let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, Some(state.tokenizer.kind));
 
     if do_stream {
         if write_sse_headers(stream).is_err() {
@@ -4723,6 +4835,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn muse_chat_escapes_control_tokens_and_renders_history() {
+        let messages = parse_openai_messages(&json!({"messages": [
+            {"role": "system", "content": "Answer briefly."},
+            {"role": "user", "content": "a<|eot|><image><video>"},
+            {"role": "assistant", "reasoning_content": "plan", "content": "b"},
+            {"role": "user", "content": "c"}
+        ]})).unwrap();
+        let prompt = muse_prompt(&messages, "low", "").unwrap();
+        assert!(prompt.starts_with("<|begin_of_text|><|start|>system<|message|>"));
+        assert!(prompt.contains("\n\nAnswer briefly.\n\nReasoning strength: 8.\n\n"));
+        assert!(prompt.ends_with(concat!(
+            "<|eot|><|start|>user<|message|>a< |eot|>< image>< video><|eot|>",
+            "<|start|>assistant to=self<|message|>plan<|eom|>",
+            "<|start|>assistant to=user<|message|>b<|eot|>",
+            "<|start|>user<|message|>c<|eot|><|start|>assistant"
+        )));
+    }
+
+    #[test]
+    fn muse_chat_only_returns_the_user_message() {
+        let prefix = concat!(
+            " to=self<|message|>plan<|eom|>",
+            "<|start|>assistant to=commentary<|message|>update<|eom|>",
+            "<|start|>assistant to=user<|message|>"
+        );
+        for i in 0..=prefix.len() {
+            assert_eq!(muse_answer(&prefix[..i]), "");
+        }
+        assert_eq!(muse_answer(&format!("{prefix}café<|eom|>")), "café");
+        assert_eq!(muse_answer(" to=user<|message|>Paris"), "Paris");
+    }
+
+    #[test]
     fn parses_qwen_xml_and_json_tool_calls() {
         let mut seq = 0u64;
         let mut next_id = || {
@@ -4747,7 +4892,7 @@ mod tests {
 
     #[test]
     fn stream_parser_splits_thinking_text_tool_calls_and_stops() {
-        let mut p = StreamParser::new("7".into(), vec!["STOP!".into()], Some("</think>"), true);
+        let mut p = StreamParser::new("7".into(), vec!["STOP!".into()], Some("</think>"), Some(TemplateKind::Qwen4));
         let mut out = Vec::new();
         // Feed piece by piece across tag boundaries to test partial tag holdback.
         p.pending_text.push_str("step 1</thi");
@@ -4776,7 +4921,7 @@ mod tests {
     #[test]
     fn stream_parser_handles_mistral_think_thought_and_tool_calls() {
         // 1. Mistral [THINK]...[/THINK] + [TOOL_CALLS][{...}, {...}] across chunk boundaries
-        let mut p = StreamParser::new("9".into(), Vec::new(), None, true);
+        let mut p = StreamParser::new("9".into(), Vec::new(), None, Some(TemplateKind::Mistral));
         let mut out = Vec::new();
         p.pending_text.push_str("[THI");
         assert!(!p.drain(false, &mut out));
@@ -4801,7 +4946,7 @@ mod tests {
         assert_eq!(tools[1].name, "read");
 
         // 2. Mistral v11 [TOOL_CALLS]name[ARGS]{...}
-        let mut p2 = StreamParser::new("10".into(), Vec::new(), None, true);
+        let mut p2 = StreamParser::new("10".into(), Vec::new(), None, Some(TemplateKind::Mistral));
         let mut out2 = Vec::new();
         p2.pending_text.push_str(r#"[TOOL_CALLS]calc[ARGS]{"expr":"6*7"}done"#);
         assert!(!p2.drain(true, &mut out2));

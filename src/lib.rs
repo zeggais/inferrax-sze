@@ -8,6 +8,7 @@ mod linear;
 mod prism;
 pub mod quant;
 mod mistral5;
+mod muse_glimmer;
 mod qwen;
 mod qwen35;
 mod qwen4;

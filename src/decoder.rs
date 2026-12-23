@@ -1,5 +1,6 @@
 use crate::{
     Checkpoint,
+    muse_glimmer::MuseGlimmer,
     mistral5::{Mistral5, Mistral5PromptSnap},
     qwen4::{Qwen4, Qwen4PromptSnap},
     qwen35::{Qwen35, Qwen35PromptSnap},
@@ -53,6 +54,7 @@ pub fn greedy_token(logits: &[f32]) -> Result<u32, String> {
 }
 
 enum State {
+    MuseGlimmer(MuseGlimmer),
     Qwen35(Qwen35),
     Qwen4(Qwen4),
     Mistral5(Mistral5),
@@ -96,10 +98,12 @@ impl Checkpoint {
                 State::Qwen35(Qwen35::new(self)?)
             }
             "qwen4_moe_text" => State::Qwen4(Qwen4::new(self)?),
+            "muse_glimmer_text" => State::MuseGlimmer(MuseGlimmer::new(self)?),
             "mistral_large5" => State::Mistral5(Mistral5::new(self)?),
             _ => return Err(format!("unsupported text model_type: {kind}")),
         };
         let limit = match &mut state {
+            State::MuseGlimmer(_) => max_model_len.unwrap_or(model_max.min(8192)),
             State::Qwen35(_) => max_model_len.unwrap_or(model_max),
             State::Qwen4(s) => {
                 if let Some(req) = max_model_len {
@@ -148,6 +152,7 @@ impl Decoder<'_> {
             return None;
         }
         match &mut self.state {
+            State::MuseGlimmer(_) => None,
             State::Mistral5(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Mistral5),
             State::Qwen4(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen4),
             State::Qwen35(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen35),
@@ -177,7 +182,11 @@ impl Decoder<'_> {
     /// Append a nonempty prompt, projecting only its last state to vocabulary logits.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         let (end, hidden) = self.forward_chunk(tokens)?;
-        let logits = self.checkpoint.linear(self.head(), &hidden)?;
+        let mut logits = self.checkpoint.linear(self.head(), &hidden)?;
+        // Both logit transforms are monotonic, so greedy decoding can use the raw head.
+        if let State::MuseGlimmer(s) = &self.state {
+            s.scale_logits(&mut logits);
+        }
         self.finish_projection(end, logits)
     }
 
@@ -369,7 +378,7 @@ impl Decoder<'_> {
         match &self.state {
             State::Qwen35(s) => s.head.as_str(),
             State::Qwen4(s) => s.head,
-            State::Mistral5(_) => "language_model.lm_head",
+            State::Mistral5(_) | State::MuseGlimmer(_) => "language_model.lm_head",
         }
     }
 
@@ -399,7 +408,7 @@ impl Decoder<'_> {
         }
         let end = pos.checked_add(tokens.len()).ok_or("context length overflow")?;
         match &self.state {
-            State::Qwen35(_) => (),
+            State::Qwen35(_) | State::MuseGlimmer(_) => (),
             State::Qwen4(s) => s.check_position(end - 1)?,
             State::Mistral5(s) => s.check_position(end - 1)?,
         }
@@ -434,6 +443,13 @@ impl Decoder<'_> {
         }
         let end = self.begin_chunk(tokens)?;
         let start = end - tokens.len();
+        if let State::MuseGlimmer(s) = &mut self.state {
+            if self.multimodal.is_some() {
+                return Err("Muse Glimmer supports text input only".into());
+            }
+            let hidden = s.forward_chunk(self.checkpoint, tokens, start)?;
+            return Ok((end, hidden, Vec::new(), None));
+        }
         if let State::Mistral5(s) = &mut self.state {
             let (hidden, pre_tok) = s.forward_chunk(self.checkpoint, tokens, start, emit_greedy)?;
             return Ok((end, hidden, Vec::new(), pre_tok));
