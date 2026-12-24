@@ -59,7 +59,7 @@ For the local OpenAI-compatible API, run this command in place of `chat`.
 ./target/release/inferrax serve scratch/Muse-Glimmer-1.5 --shared-cache-mib 14336 --expert-cache-mib 0 --thinking low --kv-cache fp32 --cc 1 --port 18086 --plain
 ```
 
-With the settings above, Inferrax loads the 4-bit text projections directly into shared Metal buffers on the first request. Keep the process running to reuse the weights. Metal runs all 52 layers in one command buffer per batch of up to 128 tokens. Batches of 16 or more tokens use FP16 inputs and FP32 accumulation for projections. Rounding can change the selected token when scores are close.
+With the settings above, Inferrax loads the 4-bit text projections directly into shared Metal buffers on the first request. Keep the process running to reuse the weights. For an initial prompt of at least 64 tokens, Metal processes four layers at a time while Inferrax reads the next weights. Once loaded, all 52 layers run in one command buffer per batch of up to 192 tokens. Batches of 16 or more tokens use FP16 inputs and FP32 accumulation for projections. Rounding can change the selected token when scores are close.
 
 The default context is 8,192 tokens. Global layers retain the full prefix and local layers attend to the last 2,048 tokens. The FP32 KV cache can reuse a matching prefix while all required positions remain available. In chat, `/clear` resets the history and KV cache while keeping the weights loaded.
 

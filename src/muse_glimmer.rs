@@ -138,14 +138,16 @@ impl MuseGlimmer {
         tokens: &[u32],
         pos: usize,
     ) -> Result<Vec<f32>, String> {
+        let mut pass = TilePass::default();
         if pos == 0 {
-            self.resident = Resident::new(self, c)?;
+            self.resident = Resident::new(self, c, tokens, &mut pass)?;
         }
         if let Some(gpu) = &mut self.resident {
-            let mut last = gpu.forward(c, tokens, pos, &self.attention, self.post_eps)?;
+            let mut last = gpu.forward(c, tokens, pos, &self.attention, self.post_eps, pass)?;
             rms(&mut last, &self.final_norm, self.attention.eps, 0.);
             return Ok(last);
         }
+        drop(pass);
         self.forward_reference(c, tokens, pos)
     }
 
@@ -282,8 +284,8 @@ impl Attention {
     }
 }
 
-// Two 64-row GEMM blocks fit in the shared Metal staging buffer.
-const TILE: usize = 128;
+// Three 64-row GEMM blocks fit in the shared Metal staging buffer.
+const TILE: usize = 192;
 
 // A ring can replay the prefix at any position whose causal window is still intact.
 // The first overwritten slot permanently advances this lower bound, even after a rewind.
@@ -302,8 +304,10 @@ struct MetalLayer {
 }
 
 unsafe extern "C" {
+    fn emlx_muse_wait(pending: *mut c_void, error: *mut c_char, capacity: usize) -> bool;
     fn emlx_muse_forward(
         handle: *mut c_void,
+        pending: *mut *mut c_void,
         layers: *const MetalLayer,
         n: usize,
         input: *const f32,
@@ -318,6 +322,92 @@ unsafe extern "C" {
     ) -> bool;
 }
 
+// During first use Metal can run one group of layers while the next group's
+// weights are read. The residual stays in staging until the last group finishes.
+#[derive(Default)]
+struct TilePass {
+    input: Vec<f32>,
+    command: *mut c_void,
+    submitted: usize,
+}
+
+impl Drop for TilePass {
+    fn drop(&mut self) {
+        if !self.command.is_null() {
+            // SAFETY: the retained command owns its resources. Drain it on fallback,
+            // cancellation or an IO error before any other operation reuses staging.
+            unsafe { emlx_muse_wait(self.command, std::ptr::null_mut(), 0) };
+        }
+    }
+}
+
+impl TilePass {
+    fn run(
+        &mut self,
+        c: &Checkpoint,
+        layers: &[MetalLayer],
+        tokens: &[u32],
+        pos: usize,
+        a: &Attention,
+        post_eps: f32,
+        last: Option<&mut [f32]>,
+    ) -> Result<(), String> {
+        let mut error = [0u8; 4096];
+        let input = &mut self.input;
+        let src = if self.command.is_null() {
+            input.clear();
+            input.reserve(tokens.len() * 6656);
+            for &id in tokens {
+                let start = input.len();
+                c.row_into("language_model.model.embed_tokens", id as usize, input)?;
+                let row = &mut input[start..];
+                width("embed_tokens", row, 6656)?;
+                normalize(row, a.eps);
+            }
+            input.as_ptr()
+        } else {
+            let cmd = std::mem::take(&mut self.command);
+            // SAFETY: consumes the previous submission exactly once.
+            if !unsafe { emlx_muse_wait(cmd, error.as_mut_ptr().cast(), error.len()) } {
+                return Err(crate::metal_error(&error));
+            }
+            std::ptr::null()
+        };
+        let (pending, dst) = match last {
+            Some(row) => {
+                assert_eq!(row.len(), 6656);
+                (std::ptr::null_mut(), row.as_mut_ptr())
+            }
+            None => (&mut self.command as *mut _, std::ptr::null_mut()),
+        };
+        let block = &layers[self.submitted..];
+        // SAFETY: new() validated all matrix dimensions. Input is copied before
+        // returning. Only the synchronous final pass writes to the host row.
+        let ok = unsafe {
+            emlx_muse_forward(
+                c.gpu()?.handle_ptr(),
+                pending,
+                block.as_ptr(),
+                block.len(),
+                src,
+                dst,
+                pos as u32,
+                tokens.len() as u32,
+                a.eps,
+                post_eps,
+                a.scale * (a.d as f32).sqrt(),
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if !ok {
+            return Err(crate::metal_error(&error));
+        }
+        self.submitted = if pending.is_null() { 0 } else { layers.len() };
+        Ok(())
+    }
+}
+
 struct Resident {
     checkpoint: (u64, u64),
     rewind_floor: usize,
@@ -327,7 +417,12 @@ struct Resident {
 }
 
 impl Resident {
-    fn new(model: &MuseGlimmer, c: &Checkpoint) -> Result<Option<Self>, String> {
+    fn new(
+        model: &MuseGlimmer,
+        c: &Checkpoint,
+        tokens: &[u32],
+        pass: &mut TilePass,
+    ) -> Result<Option<Self>, String> {
         let a = &model.attention;
         if (a.heads, a.kv_heads, a.d, model.final_norm.len()) != (32, 2, 128, 6656)
             || model.limit > 8192
@@ -341,6 +436,7 @@ impl Resident {
         }
         let mut layers = Vec::new();
         let mut buffers = Vec::new();
+        let overlap = c.shared_cache_bytes() == 0 && tokens.len() >= 64;
         for l in &model.layers {
             if crate::interrupted() {
                 return Err("interrupted".into());
@@ -393,6 +489,9 @@ impl Resident {
                 slots: slots as u32,
             });
             buffers.push(kv);
+            if overlap && layers.len() < model.layers.len() && layers.len() - pass.submitted == 4 {
+                pass.run(c, &layers, &tokens[..tokens.len().min(TILE)], 0, a, model.post_eps, None)?;
+            }
         }
         Ok(Some(Self { checkpoint: c.shared_identity(), rewind_floor: 0, layers, _kv: buffers }))
     }
@@ -404,47 +503,17 @@ impl Resident {
         mut pos: usize,
         a: &Attention,
         post_eps: f32,
+        mut pass: TilePass,
     ) -> Result<Vec<f32>, String> {
         if c.shared_identity() != self.checkpoint {
             return Err("Muse Glimmer checkpoint cache changed during decoding".into());
         }
         let mut last = vec![0.; 6656];
-        let mut input = Vec::with_capacity(tokens.len().min(TILE) * 6656);
         for tile in tokens.chunks(TILE) {
             if crate::interrupted() {
                 return Err("interrupted".into());
             }
-            input.clear();
-            for &id in tile {
-                let start = input.len();
-                c.row_into("language_model.model.embed_tokens", id as usize, &mut input)?;
-                let row = &mut input[start..];
-                width("embed_tokens", row, 6656)?;
-                normalize(row, a.eps);
-            }
-            let mut error = [0u8; 4096];
-            // SAFETY: the decoder borrows its immutable checkpoint for its lifetime.
-            // new() checked all matrix/norm widths and owns the KV rings. The caller
-            // bounds pos + tile.len() by the context limit. The bridge waits before returning.
-            let ok = unsafe {
-                emlx_muse_forward(
-                    c.gpu()?.handle_ptr(),
-                    self.layers.as_ptr(),
-                    self.layers.len(),
-                    input.as_ptr(),
-                    last.as_mut_ptr(),
-                    pos as u32,
-                    tile.len() as u32,
-                    a.eps,
-                    post_eps,
-                    a.scale * (a.d as f32).sqrt(),
-                    error.as_mut_ptr().cast(),
-                    error.len(),
-                )
-            };
-            if !ok {
-                return Err(crate::metal_error(&error));
-            }
+            pass.run(c, &self.layers, tile, pos, a, post_eps, Some(&mut last))?;
             pos += tile.len();
         }
         for layer in &self.layers {
@@ -487,6 +556,25 @@ mod tests {
         // Include both the single-row FP32 kernel and batched FP16 inputs.
         let tokens =
             [954, 7963, 323, 11698, 373, 13796, 26, 589, 7963, 323, 26049, 373, 30827, 26, 589, 7963, 323];
+        // A cold tile crosses a load boundary. A warm replay must produce the
+        // identical residual with one submission, including the following KV read.
+        {
+            let ids = tokens.into_iter().cycle().take(TILE).collect::<Vec<_>>();
+            let mut short = MuseGlimmer::new(&c, 512).unwrap();
+            short.layers.truncate(5);
+            let before = c.metal_waits();
+            let cold = short.forward_chunk(&c, &ids, 0).unwrap();
+            assert_eq!(c.metal_waits() - before, 2);
+            let next = short.forward_chunk(&c, &tokens[..1], TILE).unwrap();
+            let before = c.metal_waits();
+            assert_eq!(short.forward_chunk(&c, &ids, 0).unwrap(), cold);
+            assert_eq!(c.metal_waits() - before, 1);
+            assert_eq!(short.forward_chunk(&c, &tokens[..1], TILE).unwrap(), next);
+            let mut reference = MuseGlimmer::new(&c, 512).unwrap();
+            reference.layers.truncate(5);
+            compare(&cold, &reference.forward_reference(&c, &ids, 0).unwrap());
+            compare(&next, &reference.forward_reference(&c, &tokens[..1], TILE).unwrap());
+        }
         for (pos, chunk) in [(0, &tokens[..]), (tokens.len(), &tokens[3..4])] {
             let before = c.metal_waits();
             let x = gpu.forward_chunk(&c, chunk, pos).unwrap();
