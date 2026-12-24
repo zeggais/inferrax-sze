@@ -107,6 +107,21 @@ cargo run --release --locked --example quant_kld -- \
 
 ---
 
+## Muse Glimmer 1.5 30B
+
+Follow the [Muse setup](README.md#muse-glimmer-15-on-an-m3-pro-with-36-gib) for the MLX 4-bit checkpoint. From the repository root, run
+
+```sh
+cargo build --release --locked --example muse_bench
+python3 benchmarks/compare.py muse --model scratch/Muse-Glimmer-1.5 --trials 3 --max-tokens 128
+```
+
+The benchmark uses the Qwen4 chat workload with Muse's own template and low reasoning effort. Override the user message with `--prompt`. Inferrax keeps the weights loaded with a 14 GiB shared cache and starts each request with a fresh FP32 KV cache. The first request includes lazy weight loading. The JSON report lists it as `warmup` and excludes it from all medians. Each measured request must reproduce its token IDs.
+
+Timing starts after prompt formatting. `ttft_ms` measures the first generated token, including private reasoning. `first_text_ms` measures the first visible answer and stays `null` if none appears within the budget. `elapsed_ms` covers the full request. `decode_tok_s` counts all generated tokens after the first, including EOS if reached, divided by the time after TTFT. It is `null` for a single token. `peak_phys_gib` is the peak physical footprint of the Inferrax process.
+
+---
+
 ## How `inferrax` Hosts a ~100B MoE Model in ~23 GiB (M5 Pro / 32–36 GiB Macs)
 
 <p align="center">

@@ -67,6 +67,13 @@ The fast path requires the native 4-bit checkpoint above, at least 14 GiB of sha
 
 This implementation supports greedy text inference. It follows the [Muse 1.5 chat template](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit/blob/1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607/chat_template.jinja) and returns the final user-facing message. The token budget includes reasoning. Both `--thinking low` and `--thinking off` select the lowest strength. Use `generate` for raw completions. Image, video, tool calls and speculative decoding are unsupported for Muse.
 
+Run the [Muse benchmark](BENCHMARKS.md#muse-glimmer-15-30b) with the checkpoint above to measure time to first token, time to first visible text, decode speed and peak memory.
+
+```bash
+cargo build --release --locked --example muse_bench
+python3 benchmarks/compare.py muse
+```
+
 ## The idea: bounded selective MoE residency + Metal 4.1
 
 Conventional local runtimes load or `mmap`-fault the entire model into unified memory. On a 95B-A7B MoE checkpoint (`46.55 GiB` on disk, 512 routed experts per layer), full-model loading takes **42.6 GiB** in Apple MLX — overflowing 32–36 GiB Pro Macs and adding **+5.2 GiB** of macOS swap even on a 64 GiB M5 Max.
