@@ -151,6 +151,7 @@ pub struct DFlash2 {
     handle: NonNull<c_void>,
     linear_ptr: *mut c_void,
     cfg: NativeConfig,
+    muse: bool,
     target_layer_ids: Vec<usize>,
     vocab_size: usize,
     mask_token_id: u32,
@@ -193,6 +194,9 @@ struct DepthModel {
     ema_toks: f32,
     ema_ms: f32,
     last_draft_ms: f32,
+    // Scale dense target timings to the estimator's MoE latency range.
+    // Zero defers calibration until the first verification, after prefill.
+    time_unit_ms: f32,
 }
 
 impl DepthModel {
@@ -226,6 +230,7 @@ impl DepthModel {
             ema_toks: 2.3,
             ema_ms: init_draft + v0 + v1 * 1.8,
             last_draft_ms: init_draft,
+            time_unit_ms: 1.0,
         }
     }
 
@@ -240,6 +245,11 @@ impl DepthModel {
     }
 
     fn observe_verify(&mut self, verified: usize, accepted: usize, verify_ms: f32) {
+        if self.time_unit_ms == 0.0 {
+            if verified == 0 || !verify_ms.is_finite() || verify_ms <= 0.1 { return; }
+            self.time_unit_ms = (verify_ms / self.verify_cost_ms(verified)).max(1.0);
+        }
+        let verify_ms = verify_ms / self.time_unit_ms;
         if !verify_ms.is_finite() || verify_ms <= 0.1 || verify_ms > 60.0 {
             return;
         }
@@ -319,6 +329,29 @@ impl Drop for Session {
     fn drop(&mut self) {
         // SAFETY: unique owner of this request's private Metal KV ring buffer.
         unsafe { emlx_dflash2_state_destroy(self.state.as_ptr()) };
+    }
+}
+
+// The Metal pipelines specialize blocks of up to eight rows (anchor included).
+// Muse is trained with sixteen positions but can draft on shorter blocks.
+fn draft_block_size(cfg: &Value, muse: bool) -> Result<u32, String> {
+    let size = cfg["dflash_config"].get("block_size")
+        .or_else(|| cfg.get("block_size"))
+        .and_then(Value::as_u64);
+    match size {
+        Some(n @ 2..=8) => Ok(n as u32),
+        Some(16) if muse => Ok(8),
+        _ => Err("unsupported DFlash2 block_size (expected 2..=8 or Muse's 16)".into()),
+    }
+}
+
+fn draft_theta(cfg: &Value) -> Result<f32, String> {
+    let theta = cfg.get("rope_theta")
+        .or_else(|| cfg["rope_parameters"].get("rope_theta"));
+    match theta {
+        None => Ok(10_000_000.0),
+        Some(v) => v.as_f64().map(|n| n as f32)
+            .filter(|n| n.is_finite() && *n > 0.0).ok_or_else(|| "invalid DFlash2 rope_theta".into()),
     }
 }
 
@@ -612,18 +645,17 @@ impl DFlash2 {
         let nk = req_u32(&cfg, "num_key_value_heads")?;
         let hd = req_u32(&cfg, "head_dim")?;
         let vocab_size = req_usize(&cfg, "vocab_size")?;
-        let block_size = dflash
-            .get("block_size")
-            .or_else(|| cfg.get("block_size"))
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| (2..=8).contains(&n))
-            .ok_or("DFlash2 block_size must be in 2..=8")?;
+        let tcfg = target.text();
+        let muse = tcfg["model_type"] == "muse_glimmer_text";
+        let block_size = draft_block_size(&cfg, muse)?;
         let window = cfg
             .get("sliding_window")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(2048);
+        if muse && window != 2048 {
+            return Err("Muse DFlash2 requires a 2048-token sliding window".into());
+        }
         let conv_ks = req_u32(dflash, "conv_kernel_size")?;
         let conv_group = req_u32(dflash, "conv_group_size")?;
         let selector_rank = req_u32(dflash, "selector_rank")?;
@@ -639,10 +671,7 @@ impl DFlash2 {
             .get("rms_norm_eps")
             .and_then(Value::as_f64)
             .unwrap_or(1e-6) as f32;
-        let theta = cfg
-            .get("rope_theta")
-            .and_then(Value::as_f64)
-            .unwrap_or(10_000_000.0) as f32;
+        let theta = draft_theta(&cfg)?;
 
         let target_layer_ids: Vec<usize> = dflash
             .get("target_layer_ids")
@@ -660,10 +689,12 @@ impl DFlash2 {
         }
 
         // Validate against target checkpoint
-        let tcfg = target.text();
         let target_hidden = req_u32(tcfg, "hidden_size")?;
         let target_vocab = req_usize(tcfg, "vocab_size")?;
         let target_layers = req_usize(tcfg, "num_hidden_layers")?;
+        if muse && req_usize(&cfg, "num_target_layers")? != target_layers {
+            return Err("DFlash2 num_target_layers differs from Muse decoder depth".into());
+        }
         if hidden != target_hidden || vocab_size != target_vocab {
             return Err(format!(
                 "DFlash2 mismatch with target: hidden {hidden} vs {target_hidden}, vocab {vocab_size} vs {target_vocab}"
@@ -675,7 +706,7 @@ impl DFlash2 {
         if cfg.get("use_gemma_norm").and_then(Value::as_bool) == Some(true) {
             return Err("DFlash2 use_gemma_norm=true is not supported".into());
         }
-        if hd > 128 || nq % nk != 0 || hidden % conv_group != 0 || selector_top_k > 16 {
+        if hd > 128 || nk == 0 || nq % nk != 0 || conv_group == 0 || hidden % conv_group != 0 || selector_top_k > 16 {
             return Err("unsupported DFlash2 head/conv/selector dimensions".into());
         }
 
@@ -846,6 +877,7 @@ impl DFlash2 {
             handle,
             linear_ptr,
             cfg: native_cfg,
+            muse,
             target_layer_ids,
             vocab_size,
             mask_token_id,
@@ -960,7 +992,10 @@ impl DFlash2 {
             )
         };
         let state = NonNull::new(ptr).ok_or_else(|| metal_error(&error))?;
-        let tail_start = if self.vocab_size >= 163_840 {
+        let tail_start = if self.muse && self.vocab_size == 202_048 {
+            // Muse reserves 2,048 IDs above the BPE vocabulary for control tokens.
+            200_000
+        } else if self.vocab_size >= 163_840 {
             ((self.vocab_size - 512) & !63) as u32
         } else {
             self.vocab_size as u32
@@ -969,7 +1004,8 @@ impl DFlash2 {
         let hidden = self.cfg.hidden as usize;
         let k = self.cfg.selector_top_k as usize;
         let rank = self.cfg.selector_rank as usize;
-        let depth_model = DepthModel::new(self.cfg.weight_bits);
+        let mut depth_model = DepthModel::new(self.cfg.weight_bits);
+        if self.muse { depth_model.time_unit_ms = 0.0; }
         Ok(Session {
             state,
             fed: 0,
@@ -1288,8 +1324,8 @@ impl DFlash2 {
             )
         };
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        if offset_rows == 0 {
-            let clamped = (elapsed_ms as f32).clamp(0.3, 8.0);
+        if offset_rows == 0 && session.depth_model.time_unit_ms > 0.0 {
+            let clamped = (elapsed_ms as f32 / session.depth_model.time_unit_ms).clamp(0.3, 8.0);
             session.est_draft_ms = 0.8 * session.est_draft_ms + 0.2 * clamped;
             session.depth_model.last_draft_ms = clamped;
         }
@@ -1559,6 +1595,32 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_ID: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn muse_assistant_uses_nested_rope_and_a_shorter_metal_block() {
+        let cfg = json!({"rope_parameters":{"rope_theta":500000.0}, "dflash_config":{"block_size":16}});
+        assert_eq!(draft_theta(&cfg).unwrap(), 500_000.);
+        assert_eq!(draft_block_size(&cfg, true).unwrap(), 8);
+        assert!(draft_block_size(&cfg, false).is_err());
+        assert!(draft_block_size(&json!({"block_size":17}), true).is_err());
+        assert!(draft_theta(&json!({"rope_theta":0})).is_err());
+        let legacy = json!({"block_size":5,"rope_theta":10000.0});
+        assert_eq!(draft_block_size(&legacy, false).unwrap(), 5);
+        assert_eq!(draft_theta(&legacy).unwrap(), 10_000.);
+    }
+
+    #[test]
+    fn dense_verification_latency_is_not_discarded_as_an_outlier() {
+        let mut depth = DepthModel::new(4);
+        depth.time_unit_ms = 0.;
+        depth.observe_verify(0, 0, 3200.);
+        assert_eq!(depth.time_unit_ms, 0.);
+        depth.observe_verify(2, 1, 180.);
+        depth.observe_verify(3, 2, 205.);
+        assert!(depth.time_unit_ms > 1.);
+        assert_eq!(depth.seen_v[2], 1.);
+        assert_eq!(depth.seen_v[3], 1.);
+    }
 
     fn write_safetensors(path: &Path, tensors: &[(&str, &[usize], Vec<f32>)]) {
         let mut header = json!({});

@@ -17,6 +17,11 @@ Examples:
       --model /path/to/Mistral-Large-5-95B-A7B-MLX \
       --mlx-python /path/to/omlx/python3
 
+  # Muse Glimmer 1.5: native greedy chat, one warmup then three measured requests
+  cargo build --release --locked --example muse_bench
+  python3 benchmarks/compare.py muse --model scratch/Muse-Glimmer-1.5
+  python3 benchmarks/compare.py muse --draft /path/to/Muse-DFlash2 --draft-format int4 --lookahead 5
+
   # Optional llama.cpp GGUF comparison (any OpenAI-compatible llama-server build)
   python3 benchmarks/compare.py llama \
       --llama-server /path/to/llama-server \
@@ -27,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import signal
 import subprocess
 import sys
@@ -40,7 +46,7 @@ CODE_PROMPT_QWEN4 = (
     "Write a Python function that merges two sorted lists and explain its time complexity.\n\n"
     "```python\n"
 )
-CHAT_PROMPT_QWEN4 = (
+CHAT_PROMPT = (
     "I keep putting off difficult tasks until the last minute. How can I change this habit "
     "without planning every hour of my day? Give an example for tomorrow morning."
 )
@@ -50,13 +56,35 @@ CODE_PROMPT_MISTRAL5 = (
 )
 
 
-def swap_used_mib() -> float:
-    out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True)
-    return float(out.split("used =")[1].split("M")[0])
+def read_sysctl(name: str) -> str | None:
+    # Restricted processes may lack access to system-wide memory counters.
+    result = subprocess.run(["sysctl", "-n", name], capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
 
 
-def vm_pressure() -> int:
-    return int(subprocess.check_output(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True).strip())
+def swap_used_mib() -> float | None:
+    # macOS sysctl uses the current locale's decimal separator.
+    out = read_sysctl("vm.swapusage") or ""
+    used = re.search(r"\bused\s*=\s*(\d+(?:[.,]\d+)?)\s*M\b", out)
+    return float(used.group(1).replace(",", ".")) if used else None
+
+
+def vm_pressure() -> int | None:
+    out = read_sysctl("kern.memorystatus_vm_pressure_level")
+    return int(out) if out else None
+
+
+def muse_summary(result: dict) -> dict:
+    warm = [row for row in result["trials"] if row["phase"] == "warm"]
+    metrics = ["ttft_ms", "first_text_ms", "elapsed_ms", "decode_tok_s"]
+    if "draft_format" in result:
+        metrics.extend(("decode_rounds", "draft_calls", "draft_total_ms", "avg_draft_ms",
+                        "drafted_tokens", "ingest_tokens", "verified", "accepted", "accept_rate", "replayed"))
+    for metric in metrics:
+        values = [row[metric] for row in warm if row[metric] is not None]
+        digits = 4 if metric == "accept_rate" else 1
+        result[f"median_{metric}"] = round(median(values), digits) if values else None
+    return result
 
 
 def parse_peak_footprint_gib(stderr_text: str) -> float:
@@ -305,7 +333,7 @@ p = Path({model_dir!r})
 tok = AutoTokenizer.from_pretrained(str(p))
 PREFIX = [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198]
 SUFFIX = [248046, 198, 248045, 74455, 198, 248068]
-tasks = {{'code': {CODE_PROMPT_QWEN4!r}, 'chat': {CHAT_PROMPT_QWEN4!r}}}
+tasks = {{'code': {CODE_PROMPT_QWEN4!r}, 'chat': {CHAT_PROMPT!r}}}
 store._QUANTIZATION_LAYOUTS[4, 64, 'affine'] = (('weight', 'U32'), ('scales', 'BF16'), ('biases', 'BF16'))
 mx.set_cache_limit(256 << 20)
 out_rows = []
@@ -432,6 +460,16 @@ def main() -> int:
     p_m5.add_argument("--trials", type=int, default=3)
     p_m5.add_argument("--max-tokens", type=int, default=128)
 
+    p_muse = sub.add_parser("muse", help="Benchmark Muse Glimmer 1.5 30B (inferrax chat)")
+    p_muse.add_argument("--model", default="scratch/Muse-Glimmer-1.5")
+    p_muse.add_argument("--muse-bin", default="./target/release/examples/muse_bench")
+    p_muse.add_argument("--prompt", default=CHAT_PROMPT)
+    p_muse.add_argument("--trials", type=int, default=3, help="measured requests after one warmup")
+    p_muse.add_argument("--max-tokens", type=int, default=128, help="output budget including reasoning")
+    p_muse.add_argument("--draft", help="DFlash2 checkpoint to verify against greedy Muse output")
+    p_muse.add_argument("--draft-format", help="DFlash2 weight format (default: int4)")
+    p_muse.add_argument("--lookahead", type=int, help="maximum draft tokens per step (default: up to 5)")
+
     p_ll = sub.add_parser("llama", help="Benchmark llama.cpp llama-server on a GGUF checkpoint")
     p_ll.add_argument("--llama-server", required=True)
     p_ll.add_argument("--gguf", required=True)
@@ -477,6 +515,25 @@ def main() -> int:
             )
         if args.mlx_python:
             out["results"].append(run_mlx_mistral5(args.mlx_python, args.model, max(2, args.trials - 1), args.max_tokens))
+
+    elif args.cmd == "muse":
+        if args.trials < 1 or args.max_tokens < 1:
+            p_muse.error("--trials and --max-tokens must be positive")
+        if args.draft is None and (args.draft_format is not None or args.lookahead is not None):
+            p_muse.error("--draft-format and --lookahead require --draft")
+        if args.lookahead is not None and not 1 <= args.lookahead <= 7:
+            p_muse.error("--lookahead must be between 1 and 7")
+        if not Path(args.muse_bin).is_file():
+            p_muse.error(f"{args.muse_bin} missing. Run cargo build --release --locked --example muse_bench")
+        cmd = [args.muse_bin, args.model, str(args.trials), str(args.max_tokens), args.prompt]
+        if args.draft is not None:
+            cmd.extend(["--draft", args.draft, "--draft-format", args.draft_format or "int4"])
+            if args.lookahead is not None:
+                cmd.extend(["--lookahead", str(args.lookahead)])
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+        if res.returncode:
+            return res.returncode
+        out["results"].append(muse_summary(json.loads(res.stdout)))
 
     elif args.cmd == "llama":
         out["results"].append(

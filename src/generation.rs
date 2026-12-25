@@ -600,7 +600,7 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
             concurrency: server.concurrency(),
             token_budget: cfg.token_budget,
             spec_label: spec_label_plain,
-            kv_fmt: if cfg.kv_fp16 { "fp16" } else { "fp32" }.to_owned(),
+            kv_fmt: server.kv_cache_format().to_owned(),
             expert_budget_bytes: cfg.expert_cache_bytes,
             total_ram_bytes: inferrax::server::total_memory_bytes(),
         };
@@ -679,7 +679,7 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
                     server.stats().shared_cache_bytes.max(cfg.shared_cache_bytes)
                 )),
                 st.white_bold(&ui::fmt_bytes(cfg.expert_cache_bytes)),
-                st.cyan_bold(if cfg.kv_fp16 { "fp16" } else { "fp32" }),
+                st.cyan_bold(server.kv_cache_format()),
                 st.green_bold(&cfg.prefix_cache_entries.to_string()),
             ),
             String::new(),

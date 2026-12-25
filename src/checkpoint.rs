@@ -1040,7 +1040,20 @@ impl Checkpoint {
             }
             // 3) Default native affine / dense packing.
             if matrix.data.len() <= remaining {
-                if let Some(buffer) = self.gpu()?.pack(matrix.width, matrix.data, matrix.affine, remaining) {
+                let gpu = self.gpu()?;
+                // Muse's dense 4-bit projections use the checkpoint layout directly.
+                // Read into Metal storage to avoid faulting a second copy into the mmap.
+                let direct = if let Some(q) = entry.affine.get().filter(|q| {
+                    self.text()["model_type"] == "muse_glimmer_text" && q.bits == 4 && q.group == 64
+                        && q.dtype == Dtype::BF16 && q.scales.1.len() <= (remaining - matrix.data.len()) / 2
+                }) {
+                    gpu.pack_from_files(matrix.data.len(), q.scales.1.len(), [
+                        (&self.sources[entry.shard], entry.range.start as u64),
+                        (&self.sources[q.scales.0], q.scales.1.start as u64),
+                        (&self.sources[q.biases.0], q.biases.1.start as u64),
+                    ]).map_err(|e| format!("{base}: reading projection: {e}"))?
+                } else { None };
+                if let Some(buffer) = direct.or_else(|| gpu.pack(matrix.width, matrix.data, matrix.affine, remaining)) {
                     let bytes = buffer.bytes;
                     entry.packed.set(buffer).map_err(|_| "duplicate shared projection")?;
                     self.shared_used.set(used + bytes);

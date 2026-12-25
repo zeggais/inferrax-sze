@@ -107,6 +107,29 @@ cargo run --release --locked --example quant_kld -- \
 
 ---
 
+## Muse Glimmer 1.5 30B
+
+Follow the [Muse setup](README.md#muse-glimmer-15-on-an-m3-pro-with-36-gib) for the MLX 4-bit checkpoint. From the repository root, run
+
+```sh
+cargo build --release --locked --example muse_bench
+python3 benchmarks/compare.py muse --model scratch/Muse-Glimmer-1.5 --trials 3 --max-tokens 128
+```
+
+The benchmark uses the Qwen4 chat workload with Muse's own template and low reasoning effort. Override the user message with `--prompt`. Inferrax keeps the weights loaded with a 14 GiB shared cache and starts each request with a fresh FP32 KV cache. Without a draft, the warmup includes lazy weight loading. Each measured request must reproduce its token IDs.
+
+To compare with the [Muse assistant](README.md#optional-dflash-2-decoding-for-muse), use the same prompt and output budget.
+
+```sh
+python3 benchmarks/compare.py muse --model scratch/Muse-Glimmer-1.5 --trials 3 --max-tokens 128 --draft scratch/Muse-assistant --draft-format int4 --lookahead 3
+```
+
+With a draft, a separate untimed greedy request loads the target weights and supplies the reference token IDs. The speculative warmup and every measured trial must reproduce all of them. Medians exclude the warmup in both modes. Compare warm requests across modes. The draft setup time includes quantization. The first speculative tick includes draft context ingestion. `accept_rate` is the number of accepted proposals divided by the number verified. `decode_rounds` counts target steps after the first token. `draft_total_ms` includes the draft model and candidate selection.
+
+Timing starts after prompt formatting. `ttft_ms` measures the first generated token, including private reasoning. `first_text_ms` measures the first visible answer and stays `null` if none appears within the budget. `elapsed_ms` covers the full request. `decode_tok_s` counts all generated tokens after the first, including EOS if reached, divided by the time after TTFT. It is `null` for a single token. `peak_phys_gib` is the peak physical footprint of the Inferrax process.
+
+---
+
 ## How `inferrax` Hosts a ~100B MoE Model in ~23 GiB (M5 Pro / 32–36 GiB Macs)
 
 <p align="center">

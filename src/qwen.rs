@@ -1,5 +1,6 @@
 //! Hybrid attention and feed-forward layers shared by Qwen3.5, Next and Qwen4.
 //! Each model owns its residual stream and composes these layers separately.
+pub(crate) use mlp::Mlp;
 mod mlp;
 mod resident;
 use crate::checkpoint::Checkpoint;
@@ -61,14 +62,14 @@ pub(crate) fn eps(cfg: &Value) -> Result<f32, String> {
     if e.is_finite() && e > 0. { Ok(e) } else { Err("invalid rms_norm_eps".into()) }
 }
 
-fn dot(x: &[f32], y: &[f32]) -> f32 {
+pub(crate) fn dot(x: &[f32], y: &[f32]) -> f32 {
     x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
-fn sigmoid(x: f32) -> f32 { 1. / (1. + (-x).exp()) }
+pub(crate) fn sigmoid(x: f32) -> f32 { 1. / (1. + (-x).exp()) }
 fn silu(x: f32) -> f32 { x * sigmoid(x) }
 
-fn rms(x: &mut [f32], w: &[f32], eps: f32, offset: f32) {
+pub(crate) fn rms(x: &mut [f32], w: &[f32], eps: f32, offset: f32) {
     let scale = (dot(x, x) / x.len() as f32 + eps).sqrt().recip();
     for (v, weight) in x.iter_mut().zip(w) {
         *v *= scale * (weight + offset);
@@ -443,7 +444,7 @@ fn gated_delta(
 }
 
 // Text-only mRoPE uses the same position for all three axes.
-fn rotate(x: &mut [f32], rotary: usize, theta: f32, pos: usize) {
+pub(crate) fn rotate(x: &mut [f32], rotary: usize, theta: f32, pos: usize) {
     let half = rotary / 2;
     for i in 0..half {
         let angle = pos as f32 * theta.powf(-(i as f32) / half as f32);
@@ -454,7 +455,7 @@ fn rotate(x: &mut [f32], rotary: usize, theta: f32, pos: usize) {
     }
 }
 
-fn softmax(x: &mut [f32]) -> Result<(), String> {
+pub(crate) fn softmax(x: &mut [f32]) -> Result<(), String> {
     let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.;
     for v in x.iter_mut() {

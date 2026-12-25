@@ -227,7 +227,7 @@ impl<'a> Scheduler<'a> {
         // when the core admits a request, never for the whole waiting queue.
         let mut decoder = checkpoint.decoder_with_max_model_len(max_model_len)?;
         if lookahead >= Qwen4::BATCH_ROWS || (lookahead != 0 && !decoder.can_verify()) {
-            return Err("lookahead requires resident Qwen4 or Mistral5 attention and at most fifteen drafts".into());
+            return Err("lookahead requires resident Qwen4, Mistral5 or Muse Glimmer attention and at most fifteen drafts".into());
         }
         let builtin_mtp = dflash.is_none() && lookahead > 0 && decoder.has_builtin_mtp();
         let vocab = decoder.vocab_size() as u32;
@@ -390,6 +390,16 @@ impl<'a> Scheduler<'a> {
                     }
                     continue;
                 }
+                // Rewinding just the target would leave the DFlash2 session
+                // without the accepted prefix's features. Strict extensions
+                // above retain both sessions and are safe for speculation.
+                let reuse = lcp.min(tokens.len() - 1);
+                if self.dflash.is_none() && e.decoder.can_rewind_kv(reuse) {
+                    if best.is_none_or(|(_, bl, _)| reuse > bl) {
+                        best = Some((idx, reuse, None));
+                    }
+                    continue;
+                }
                 // 2) Deepest checkpoint snapshot rollback: handles stripped reasoning,
                 //    reformatted tool calls, mutated/stripped multimodal attachments, or
                 //    shared system+tools prefixes across turns/branches.
@@ -406,11 +416,13 @@ impl<'a> Scheduler<'a> {
                     }
                 }
             }
-            if let Some((idx, _, rewind_snap)) = best {
+            if let Some((idx, snap_pos, rewind_snap)) = best {
                 if let Some(mut entry) = self.prefix_cache.remove(idx) {
-                    if let Some(sidx) = rewind_snap {
-                        let snap_pos = entry.snapshots[sidx].pos();
-                        let ok = entry.decoder.restore_prompt_snapshot(&entry.snapshots[sidx]);
+                    if snap_pos < entry.tokens.len() || rewind_snap.is_some() {
+                        let ok = match rewind_snap {
+                            Some(sidx) => entry.decoder.restore_prompt_snapshot(&entry.snapshots[sidx]),
+                            None => entry.decoder.rewind_kv(snap_pos),
+                        };
                         if ok {
                             entry.tokens.truncate(snap_pos);
                             entry.image_keys.retain(|k| k.start + k.n_tokens <= snap_pos);

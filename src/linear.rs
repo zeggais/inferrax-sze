@@ -472,7 +472,7 @@ impl Linear {
             include_str!("../native/attention.metal"), "\n", include_str!("../native/hyper.metal"), "\n",
             include_str!("../native/resident_moe.metal"), "\n", include_str!("../native/quant.metal"), "\n",
             include_str!("../native/dflash2.metal"), "\n", include_str!("../native/prefill.metal"), "\n",
-            include_str!("../native/mistral5.metal"), "\n", include_str!("../native/qwen35.metal"), "\0");
+            include_str!("../native/muse_glimmer.metal"), "\n", include_str!("../native/mistral5.metal"), "\n", include_str!("../native/qwen35.metal"), "\0");
         let mut error = [0_u8; 4096];
         // SAFETY: the source is NUL-terminated and the error buffer is writable.
         let handle = unsafe {
@@ -503,7 +503,7 @@ impl Linear {
         Some(Arc::new(Slab { handle, contents, bytes, gpu_addr }))
     }
 
-    pub(crate) fn expert_storage(&self, weights: usize, params: usize) -> Option<ExpertBuffer> {
+    fn packed_storage(&self, weights: usize, params: usize) -> Option<(Packed, NonNull<u8>)> {
         let bytes = weights.checked_add(params.checked_mul(2)?)?;
         if weights == 0 || bytes > isize::MAX as usize { return None; }
         let mut data = ptr::null_mut();
@@ -513,7 +513,42 @@ impl Linear {
         let handle = NonNull::new(handle)?;
         let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
         let packed = Packed { handle, bytes, offset: 0, gpu_addr, quant: None, expanded_g64: false, owned: true };
-        Some(ExpertBuffer { packed, contents: NonNull::new(data)?, slab: None })
+        Some((packed, NonNull::new(data)?))
+    }
+
+    pub(crate) fn expert_storage(&self, weights: usize, params: usize) -> Option<ExpertBuffer> {
+        let (packed, contents) = self.packed_storage(weights, params)?;
+        Some(ExpertBuffer { packed, contents, slab: None })
+    }
+
+    /// Fill a padding-free shared Metal allocation directly from the three SafeTensors planes.
+    pub(crate) fn pack_from_files(&self, weights: usize, params: usize,
+        sources: [(&std::fs::File, u64); 3]) -> std::io::Result<Option<Packed>>
+    {
+        use std::os::unix::fs::FileExt;
+        let Some((packed, data)) = self.packed_storage(weights, params) else { return Ok(None) };
+        // SAFETY: this new, initialized buffer is exclusively owned until all reads finish.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(data.as_ptr(), packed.bytes) };
+        let (w, rest) = bytes.split_at_mut(weights);
+        let (s, b) = rest.split_at_mut(params);
+        for ((file, offset), plane) in sources.into_iter().zip([w, s, b]) {
+            if plane.len() <= 16 << 20 {
+                file.read_exact_at(plane, offset)?;
+                continue;
+            }
+            // Keep at most four independent file reads in flight for large dense matrices.
+            let chunk = plane.len().div_ceil(4);
+            std::thread::scope(|scope| -> std::io::Result<()> {
+                let mut reads = Vec::new();
+                for (i, dst) in plane.chunks_mut(chunk).enumerate() {
+                    let start = offset + (i * chunk) as u64;
+                    reads.push(std::thread::Builder::new().spawn_scoped(scope, move || file.read_exact_at(dst, start))?);
+                }
+                for read in reads { read.join().expect("weight reader panicked")?; }
+                Ok(())
+            })?;
+        }
+        Ok(Some(packed))
     }
 
     pub(crate) fn pack(&self, width: usize, data: &[u8], affine: Option<Affine<'_>>, budget: usize) -> Option<Packed> {
@@ -791,6 +826,31 @@ mod tests {
             }
         }
         bytes
+    }
+
+    #[test]
+    fn packed_file_reads_use_explicit_plane_offsets_and_require_complete_data() {
+        let gpu = Linear::new().unwrap();
+        let data = vec![0x33; 4096];
+        let scales = encoded(Dtype::BF16, &[2.; 128]);
+        let biases = encoded(Dtype::BF16, &[-1.; 128]);
+        let path = std::env::temp_dir().join(format!("inferrax-packed-{}", std::process::id()));
+        let mut file = std::fs::File::options().read(true).write(true).create_new(true).open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        use std::io::Write;
+        file.write_all(&biases).unwrap();
+        file.write_all(&data).unwrap();
+        file.write_all(&scales).unwrap();
+
+        let planes = [(&file, 256), (&file, 4352), (&file, 0)];
+        let packed = gpu.pack_from_files(4096, 256, planes).unwrap().unwrap();
+        let q = Affine { bits: 4, group: 64, dtype: Dtype::BF16, scales: &scales, biases: &biases };
+        let rows = gpu.apply_batch(&[&[1.; 256]], Some(&packed), 32, Dtype::U32, &data, Some(q)).unwrap();
+        assert_eq!(rows[0], [1280.; 32]);
+        assert!(gpu.pack_from_files(4096, 128, planes).unwrap().is_none());
+        file.set_len(4607).unwrap();
+        let err = gpu.pack_from_files(4096, 256, planes).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
