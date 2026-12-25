@@ -220,7 +220,7 @@ impl Decoder<'_> {
     /// Process one pending input and up to fifteen proposed successors. Return
     /// the matching greedy prefix and one target correction or bonus token.
     /// The last returned token is not yet in the decoder. As with `greedy`,
-    /// the caller handles EOS. Nonempty drafts require resident Qwen4 attention.
+    /// the caller handles EOS. Nonempty drafts require a resident verifier.
     /// If scratch memory is unavailable, process just the known input.
     pub fn verify_greedy(&mut self, input: u32, drafts: &[u32]) -> Result<Vec<u32>, String> {
         if drafts.is_empty() { return self.greedy(&[input]).map(|id| vec![id]); }
@@ -231,6 +231,7 @@ impl Decoder<'_> {
 
     pub(crate) fn can_verify(&mut self) -> bool {
         match &mut self.state {
+            State::MuseGlimmer(s) => s.can_verify(self.checkpoint),
             State::Qwen4(s) => s.can_verify(),
             State::Mistral5(s) => s.can_verify(),
             _ => false,
@@ -273,6 +274,14 @@ impl Decoder<'_> {
     ) -> Vec<Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>> {
         let Some((first, _)) = rows.first() else { return Vec::new() };
         let c = first.checkpoint;
+        if matches!(first.state, State::MuseGlimmer(_)) {
+            return rows.iter_mut().map(|(decoder, tokens)| {
+                if !std::ptr::eq(decoder.checkpoint, c) {
+                    return Err("mixed verification checkpoints".into());
+                }
+                decoder.verify_muse(tokens, capture_layers)
+            }).collect();
+        }
         if matches!(first.state, State::Mistral5(_)) {
             return rows.iter_mut().map(|(decoder, tokens)| {
                 if !std::ptr::eq(decoder.checkpoint, c) {
@@ -382,6 +391,44 @@ impl Decoder<'_> {
         }).collect()
     }
 
+    fn verify_muse(&mut self, tokens: &[u32], capture_layers: Option<&[usize]>)
+        -> Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>
+    {
+        if tokens.len() > Qwen4::BATCH_ROWS {
+            return Err("verification tile exceeds capacity".into());
+        }
+        if self.multimodal.is_some() {
+            return Err("Muse Glimmer supports text input only".into());
+        }
+        let start = self.begin_chunk(tokens)? - tokens.len();
+        let State::MuseGlimmer(s) = &mut self.state else {
+            return Err("mixed verification model types".into());
+        };
+        let c = self.checkpoint;
+        let (hidden, mut captured) = s.forward_capturing(c, tokens, start, capture_layers, true)?;
+        if hidden.len() != tokens.len() || (capture_layers.is_some() && captured.len() != tokens.len()) {
+            return Err("incomplete Muse verification window".into());
+        }
+        let mut ids = Vec::with_capacity(tokens.len());
+        // Batched vocabulary projections can change the reduction order.
+        // Use the ordinary greedy head and stop at the first mismatch.
+        for (i, row) in hidden.iter().enumerate() {
+            let id = c.greedy_head("language_model.lm_head", self.vocab, &[row])?
+                .pop().ok_or("missing Muse verification logits")?;
+            ids.push(id);
+            if tokens.get(i + 1) != Some(&id) { break; }
+        }
+        let keep = ids.len();
+        // The circular KV cache retains enough slack for a whole verification
+        // window. Rejected positions are overwritten by the next causal pass.
+        if keep < tokens.len() && !s.can_rewind(start + keep) {
+            return Err("Muse verification evicted a required KV position".into());
+        }
+        captured.truncate(keep);
+        self.finish_advance(start + keep);
+        Ok((ids, tokens.len() - 1, 0, captured))
+    }
+
     fn restore(&mut self, pos: usize, snapshot: crate::qwen4::Snapshot) {
         let State::Qwen4(state) = &mut self.state else { unreachable!() };
         state.restore(snapshot);
@@ -452,8 +499,8 @@ impl Decoder<'_> {
             return Self::qwen4_chunks_capturing(self.checkpoint, &mut [(self, tokens)], capture_layers, &[emit_greedy])
                 .pop().ok_or("missing Qwen4 row")?;
         }
-        if capture_layers.is_some() {
-            return Err("DFlash2 target capture requires Qwen4".into());
+        if capture_layers.is_some() && !matches!(self.state, State::MuseGlimmer(_)) {
+            return Err("DFlash2 target capture requires Qwen4 or Muse Glimmer".into());
         }
         let end = self.begin_chunk(tokens)?;
         let start = end - tokens.len();
@@ -461,8 +508,9 @@ impl Decoder<'_> {
             if self.multimodal.is_some() {
                 return Err("Muse Glimmer supports text input only".into());
             }
-            let hidden = s.forward_chunk(self.checkpoint, tokens, start)?;
-            return Ok((end, hidden, Vec::new(), None));
+            let (mut hidden, captured) = s.forward_capturing(self.checkpoint, tokens, start, capture_layers, false)?;
+            let last = hidden.pop().ok_or("missing Muse hidden state")?;
+            return Ok((end, last, captured, None));
         }
         if let State::Mistral5(s) = &mut self.state {
             let (hidden, pre_tok) = s.forward_chunk(self.checkpoint, tokens, start, emit_greedy)?;
@@ -581,5 +629,50 @@ impl Decoder<'_> {
                 self.multimodal = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the local Muse Glimmer MLX 4-bit checkpoint and 16 GiB of available memory"]
+    fn muse_verifies_drafts_and_discards_rejected_features() -> Result<(), String> {
+        // SAFETY: the checkpoint files stay immutable throughout this test.
+        let mut c = unsafe { Checkpoint::open(std::path::Path::new("scratch/Muse-Glimmer-1.5")) }?;
+        c.set_shared_cache_bytes(14 << 30);
+        let prompt: Vec<_> = [954, 7963, 323, 11698].into_iter().cycle().take(128).collect();
+        let mut plain = c.decoder()?;
+        let mut expected = vec![plain.greedy(&prompt)?];
+        for i in 0..13 {
+            expected.push(plain.greedy(&[expected[i]])?);
+        }
+        drop(plain);
+
+        let layers = [1, 13, 25, 37, 49];
+        let mut d = c.decoder()?;
+        assert!(d.can_verify());
+        let (end, last, captured, _) = d.forward_chunk_capturing(&prompt, Some(&layers), true)?;
+        assert_eq!(captured.len(), prompt.len());
+        assert_eq!(c.greedy_head(d.head(), d.vocab_size(), &[&last])?, expected[..1]);
+        d.finish_advance(end);
+        let mut pos = 0;
+        // Force immediate rejection, a partial match, then a full match. Each
+        // new window must overwrite exactly the previous speculative suffix.
+        for hits in [0, 2, 7] {
+            let mut chunk = expected[pos..pos + 8].to_vec();
+            if hits < 7 {
+                chunk[hits + 1] = (chunk[hits + 1] + 1) % d.vocab_size() as u32;
+            }
+            let (ids, submitted, replayed, rows) = d.verify_muse(&chunk, Some(&layers))?;
+            assert_eq!(ids, expected[pos + 1..=pos + hits + 1]);
+            assert_eq!((submitted, replayed, rows.len()), (7, 0, hits + 1));
+            assert!(rows.iter().all(|row| row.len() == 6656 * layers.len()));
+            pos += ids.len();
+            assert_eq!(d.position(), Some(prompt.len() + pos));
+        }
+        assert_eq!(d.greedy(&[expected[pos]])?, expected[pos + 1]);
+        Ok(())
     }
 }

@@ -65,7 +65,21 @@ The default context is 8,192 tokens. Global layers retain the full prefix and lo
 
 The fast path requires the native 4-bit checkpoint above, at least 14 GiB of shared cache, supported Metal kernels and a context limit of at most 8,192. Other configurations use Rust attention with Metal projections. To compare the two paths on the local checkpoint, run `cargo test --release --locked --lib muse_glimmer::tests::resident_matches_reference -- --ignored --nocapture`.
 
-This implementation supports greedy text inference. It follows the [Muse 1.5 chat template](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit/blob/1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607/chat_template.jinja) and returns the final user-facing message. The token budget includes reasoning. Both `--thinking low` and `--thinking off` select the lowest strength. Use `generate` for raw completions. Image, video, tool calls and speculative decoding are unsupported for Muse.
+This implementation supports greedy text inference. It follows the [Muse 1.5 chat template](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit/blob/1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607/chat_template.jinja) and returns the final user-facing message. The token budget includes reasoning. Both `--thinking low` and `--thinking off` select the lowest strength. Use `generate` for raw completions. Image, video and tool calls are unsupported for Muse.
+
+### Optional DFlash-2 decoding for Muse
+
+Use the [Meta BF16 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant/tree/f8417c127ef82fd30337acd210ea2a89c9f9f65c) with the resident 4-bit target described above. The assistant download adds 5.54 GB. Inferrax converts the assistant matrices to INT4 in memory at startup with the following options.
+
+```bash
+hf download meta-models/Muse-Glimmer-1.5-30B-assistant --revision f8417c127ef82fd30337acd210ea2a89c9f9f65c config.json model.safetensors
+ln -s "${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}/models--meta-models--Muse-Glimmer-1.5-30B-assistant/snapshots/f8417c127ef82fd30337acd210ea2a89c9f9f65c" scratch/Muse-assistant
+./target/release/inferrax chat scratch/Muse-Glimmer-1.5 --shared-cache-mib 14336 --expert-cache-mib 0 --thinking low --draft scratch/Muse-assistant --draft-format int4 --lookahead 3
+```
+
+The same three draft options work with `serve`. The assistant reads the outputs of target layers 1, 13, 25, 37 and 49. Its training block has 16 positions. The Metal draft kernels run shorter blocks with one anchor and up to seven proposals. `--lookahead` sets an upper bound and the scheduler adjusts the depth using observed timings and acceptance.
+
+Muse checks the proposed sequence in one causal target pass, keeps the matching prefix and emits the target's next greedy token. Subsequent steps overwrite rejected KV positions. With DFlash-2, a cached conversation can resume when the request extends the stored prefix exactly. If formatting removes earlier reasoning, Inferrax may need to prefill the conversation again. Omit the draft options for ordinary greedy decoding.
 
 Run the [Muse benchmark](BENCHMARKS.md#muse-glimmer-15-30b) with the checkpoint above to measure time to first token, time to first visible text, decode speed and peak memory.
 
@@ -179,7 +193,7 @@ By default, tiny routers/gates, wide-residual `mix_weight`, `.mtp.` layers, rout
 
 | Architecture | Execution path | Context & speculation |
 | --- | --- | --- |
-| **Muse Glimmer 1.5 30B** (`muse_glimmer_text`) | Dense SwiGLU, gated grouped-query attention, MLX 4-bit | 8,192 tokens by default, greedy text decoding |
+| **Muse Glimmer 1.5 30B** (`muse_glimmer_text`) | Dense SwiGLU, gated grouped-query attention, MLX 4-bit | 8,192 tokens by default, greedy text decoding with optional DFlash-2 |
 | **Mistral Large 5** (`mistral_large5`) | Metal 4.1 NAX prefill & decode: 3-stream wide residual, multi-step GDP, sparse-indexer MQA, clamped squared-ReLU shortcut MoE | Up to **131,072** tokens (DSA sparse indexer); native **MTP** |
 | **Qwen4 MoE** (`qwen4_moe_text`) | 4-stream hyperconnections, sharded n-gram PLE, hybrid GatedDeltaNet + GQA, routed/shared MoE | Up to **65,536+** tokens; **DFlash2** (`mxfp4`/`int4`/`int8`/`bf16`) |
 | **Qwen3.5 / Qwen3-Next** (`qwen3_5*`, `qwen3_next`) | Metal 4.1 single-CB execution + Walsh-Hadamard 2-bit NAX prefill (Prism Bonsai 27B) | 64-layer dense 2-bit & hybrid MoE fixtures |

@@ -7,11 +7,20 @@ typedef struct {
     float theta;
 } MuseLayer;
 
+typedef struct {
+    const uint32_t *slots;
+    uint32_t stride;
+    void *buffer;
+    float *const *rows;
+} MuseCapture;
+
 static bool muse_project(EmlxLinear *l, id<MTLComputeCommandEncoder> enc, const Projection *jobs,
-                         size_t count, size_t x, size_t y, uint32_t m, size_t half_x,
+                         size_t count, size_t x, size_t y, uint32_t m, size_t half_x, bool verify,
                          char *error, size_t capacity) {
     EmlxPrefillArena *a = (EmlxPrefillArena *)l->prefill_arena;
-    if (m >= 16) {
+    // Keep verification in FP32, even when a full DFlash block has 16 rows.
+    bool prefill = m >= 16 && !verify;
+    if (prefill) {
         // Both group-64 U4 kernels ignore x_sum. Bind x there and skip the reduction.
         uint32_t n4 = m * (jobs->layout.cols / 4);
         [enc setComputePipelineState:a->pso_f32_to_half_bulk];
@@ -24,7 +33,7 @@ static bool muse_project(EmlxLinear *l, id<MTLComputeCommandEncoder> enc, const 
     if (count > 4) { report(error, capacity, @"Too many Muse projections"); return false; }
     for (size_t i = 0; i < count; ++i) {
         const Projection *job = &jobs[i];
-        if (m >= 16) {
+        if (prefill) {
             if (!prefill_encode_proj(enc, a, job, l->staging, x, l->staging, half_x,
                                      l->staging, x, l->staging, y, m, error, capacity)) return false;
         } else {
@@ -37,21 +46,24 @@ static bool muse_project(EmlxLinear *l, id<MTLComputeCommandEncoder> enc, const 
         }
         y += m * job->rows * sizeof(float);
     }
-    if (m >= 16) return true;
+    if (prefill) return true;
     if (m == 1 && count > 1 && project_multi(l, enc, jobs, slices, count, m)) return true;
     for (size_t i = 0; i < count; ++i)
-        project(l, enc, &jobs[i], slices[i], 0, jobs[i].rows, m);
+        project_opts(l, enc, &jobs[i], slices[i], 0, jobs[i].rows, m, !verify);
     return true;
 }
 
 static void muse_norm(EmlxLinear *l, id<MTLComputeCommandEncoder> enc, void *norm,
-                      size_t src, size_t dst, uint32_t m, float eps, bool add) {
-    float params[] = {eps, add ? 1.f : 0.f};
+                      size_t src, size_t dst, uint32_t m, float eps, bool add,
+                      const MuseCapture *capture, uint32_t slot) {
+    float params[] = {eps, add ? 1.f : 0.f, slot ? (float)(capture->stride / 4) : 0.f, 0.f};
     [enc setComputePipelineState:l->pipelines[MuseNorm]];
     [enc setBuffer:l->staging offset:src atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)norm offset:0 atIndex:1];
     [enc setBuffer:l->staging offset:dst atIndex:2];
     [enc setBytes:params length:sizeof(params) atIndex:3];
+    id<MTLBuffer> out = slot ? (__bridge id<MTLBuffer>)capture->buffer : l->staging;
+    [enc setBuffer:out offset:(slot ? (slot - 1) * 6656 * sizeof(float) : 0) atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(m, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
@@ -67,6 +79,7 @@ bool emlx_muse_wait(void *pending, char *error, size_t capacity) {
 }
 
 bool emlx_muse_forward(void *handle, void **pending, const MuseLayer *layers, size_t n, const float *input, float *last,
+                       MuseCapture capture, bool all_rows,
                        uint32_t pos, uint32_t m, float eps, float post_eps, float scale,
                        char *error, size_t capacity) {
     @autoreleasepool {
@@ -89,10 +102,10 @@ bool emlx_muse_forward(void *handle, void **pending, const MuseLayer *layers, si
         // At decode time each head can reduce up to 64 independent KV spans.
         // The shared split kernel expects a contiguous prefix, not a wrapped ring.
         size_t partials = 0;
-        uint32_t splits = MIN(64u, (pos + 16u) / 16u);
-        bool split = m == 1 && splits >= 8 &&
+        uint32_t max_splits = MIN(64u, (pos + m + 15u) / 16u);
+        bool split = (m == 1 || all_rows) && max_splits >= 8 &&
                      l->pipelines[GqaFlashSplit].maxTotalThreadsPerThreadgroup >= 512 &&
-                     region(&cursor, 32 * splits * (128 + 4), sizeof(float), buf.length, &partials);
+                     region(&cursor, m * 32 * max_splits * (128 + 4), sizeof(float), buf.length, &partials);
         // Each projection consumes norm before the branch output overwrites it.
         const size_t branch = norm;
         // Asynchronous load-time passes keep their bound resources alive.
@@ -107,8 +120,8 @@ bool emlx_muse_forward(void *handle, void **pending, const MuseLayer *layers, si
         for (size_t i = 0; i < n; ++i) {
             const MuseLayer *layer = &layers[i];
             const Projection *jobs = layer->jobs;
-            muse_norm(l, enc, layer->norms[0], res, norm, m, eps, false);
-            if (!muse_project(l, enc, jobs, 4, norm, tmp, m, half_x, error, capacity)) return false;
+            muse_norm(l, enc, layer->norms[0], res, norm, m, eps, false, NULL, 0);
+            if (!muse_project(l, enc, jobs, 4, norm, tmp, m, half_x, all_rows, error, capacity)) return false;
             // gate=3 selects FP32 with a causal window. Global layers use the entire context.
             AttentionShape s = {2, 32, 128, layer->slots, layer->window, 3, 0, pos, eps, layer->theta, scale, 0};
             id<MTLBuffer> kv = (__bridge id<MTLBuffer>)layer->kv;
@@ -123,32 +136,46 @@ bool emlx_muse_forward(void *handle, void **pending, const MuseLayer *layers, si
             [enc dispatchThreadgroups:MTLSizeMake(34, m, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
             [enc setBuffer:kv offset:0 atIndex:1];
-            [enc setBuffer:buf offset:qg atIndex:3];
-            [enc setBuffer:buf offset:mix atIndex:7];
             [enc setBuffer:buf offset:0 atIndex:9];
-            if (split && pos < layer->window) {
-                uint32_t window[] = {1, 0, 0, 0, 0, splits};
-                [enc setBuffer:buf offset:partials atIndex:8];
-                [enc setBytes:window length:sizeof(window) atIndex:10];
-                [enc setComputePipelineState:l->pipelines[GqaFlashSplit]];
-                [enc dispatchThreadgroups:MTLSizeMake(2, splits, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-                [enc setComputePipelineState:l->pipelines[GqaFlashReduce]];
-            } else {
-                [enc setComputePipelineState:l->pipelines[GqaFlash]];
+            // Match the single-token softmax reduction at each position. A
+            // window may cross a split-count boundary or the first ring read.
+            for (uint32_t t = 0; t < m;) {
+                uint32_t span = m - t;
+                s.pos = pos + t;
+                if (t) [enc setBytes:&s length:sizeof(s) atIndex:0];
+                [enc setBuffer:buf offset:qg + t * 8192 * sizeof(float) atIndex:3];
+                [enc setBuffer:buf offset:mix + t * 4096 * sizeof(float) atIndex:7];
+                uint32_t splits = MIN(64u, (s.pos + 16u) / 16u);
+                if (split && s.pos < layer->window) {
+                    span = MIN(span, layer->window - s.pos);
+                    if (splits < 64) span = MIN(span, 16u * splits - s.pos);
+                }
+                if (split && splits >= 8 && s.pos < layer->window) {
+                    uint32_t window[] = {span, 0, 0, 0, 0, splits};
+                    [enc setBuffer:buf offset:partials atIndex:8];
+                    [enc setBytes:window length:sizeof(window) atIndex:10];
+                    [enc setComputePipelineState:l->pipelines[GqaFlashSplit]];
+                    [enc dispatchThreadgroups:MTLSizeMake(2, splits, span) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    [enc setComputePipelineState:l->pipelines[GqaFlashReduce]];
+                } else {
+                    [enc setComputePipelineState:l->pipelines[GqaFlash]];
+                }
+                [enc dispatchThreadgroups:MTLSizeMake(32, span, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                t += span;
             }
-            [enc dispatchThreadgroups:MTLSizeMake(32, m, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            if (!muse_project(l, enc, jobs+4, 1, mix, branch, m, half_x, error, capacity)) return false;
-            muse_norm(l, enc, layer->norms[1], branch, res, m, post_eps, true);
-            muse_norm(l, enc, layer->norms[2], res, norm, m, eps, false);
-            if (!muse_project(l, enc, jobs+5, 2, norm, tmp, m, half_x, error, capacity)) return false;
+            if (!muse_project(l, enc, jobs+4, 1, mix, branch, m, half_x, all_rows, error, capacity)) return false;
+            muse_norm(l, enc, layer->norms[1], branch, res, m, post_eps, true, NULL, 0);
+            muse_norm(l, enc, layer->norms[2], res, norm, m, eps, false, NULL, 0);
+            if (!muse_project(l, enc, jobs+5, 2, norm, tmp, m, half_x, all_rows, error, capacity)) return false;
             [enc setComputePipelineState:l->pipelines[SwiGlu]];
             [enc setBuffer:buf offset:tmp atIndex:0];
             [enc setBuffer:buf offset:qg atIndex:1];
             [enc setBuffer:buf offset:mix atIndex:2];
             [enc setBuffer:buf offset:0 atIndex:3];
             [enc dispatchThreads:MTLSizeMake(19968*m, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            if (!muse_project(l, enc, jobs+7, 1, mix, branch, m, half_x, error, capacity)) return false;
-            muse_norm(l, enc, layer->norms[3], branch, res, m, post_eps, true);
+            if (!muse_project(l, enc, jobs+7, 1, mix, branch, m, half_x, all_rows, error, capacity)) return false;
+            uint32_t slot = capture.buffer ? capture.slots[i] : 0;
+            muse_norm(l, enc, layer->norms[3], branch, res, m, post_eps, true, &capture, slot);
         }
         [enc endEncoding];
         if (pending) {
@@ -161,7 +188,15 @@ bool emlx_muse_forward(void *handle, void **pending, const MuseLayer *layers, si
         if (!complete(l, cb, error, capacity)) return false;
         if (*(uint32_t *)storage) { report(error, capacity, @"Non-finite Muse activation"); return false; }
         if (m > 1) l->batched_dispatches += n * 8;
-        memcpy(last, storage + res + (m - 1) * 6656 * sizeof(float), 6656 * sizeof(float));
+        if (capture.buffer) {
+            id<MTLBuffer> captures = (__bridge id<MTLBuffer>)capture.buffer;
+            const float *src = captures.contents;
+            for (uint32_t t = 0; t < m; ++t) {
+                if (capture.rows[t]) memcpy(capture.rows[t], src + t * capture.stride, capture.stride * sizeof(float));
+            }
+        }
+        uint32_t rows = all_rows ? m : 1;
+        memcpy(last, storage + res + (m - rows) * 6656 * sizeof(float), rows * 6656 * sizeof(float));
         return true;
     }
 }

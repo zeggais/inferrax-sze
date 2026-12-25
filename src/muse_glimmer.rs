@@ -132,23 +132,57 @@ impl MuseGlimmer {
         }
     }
 
-    pub(crate) fn forward_chunk(
+    #[cfg(test)]
+    fn forward_chunk(
         &mut self,
         c: &Checkpoint,
         tokens: &[u32],
         pos: usize,
     ) -> Result<Vec<f32>, String> {
-        let mut pass = TilePass::default();
+        let (mut rows, _) = self.forward_capturing(c, tokens, pos, None, false)?;
+        rows.pop().ok_or_else(|| "empty Muse Glimmer tile".into())
+    }
+
+    pub(crate) fn can_verify(&self, c: &Checkpoint) -> bool {
+        let a = &self.attention;
+        (a.heads, a.kv_heads, a.d, self.final_norm.len()) == (32, 2, 128, HIDDEN)
+            && self.limit <= 8192
+            && c.shared_budget() >= 14 << 30
+            && c.supports_resident_projections()
+            && c.target_quant().is_none()
+            && !self.layers.iter().any(|l| l.mlp.is_routed())
+            && c.gpu().is_ok_and(|gpu| gpu.prefill_supported())
+    }
+
+    /// Capture the post-FFN residual of each selected layer before final RMSNorm.
+    /// Verification also needs the final hidden state at every input position.
+    pub(crate) fn forward_capturing(
+        &mut self,
+        c: &Checkpoint,
+        tokens: &[u32],
+        pos: usize,
+        capture_layers: Option<&[usize]>,
+        all_rows: bool,
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+        if tokens.is_empty() || (all_rows && tokens.len() > 16) {
+            return Err("invalid Muse Glimmer forward length".into());
+        }
+        let mut pass = TilePass::new(c, self.layers.len(), tokens.len(), capture_layers.unwrap_or_default())?;
         if pos == 0 {
             self.resident = Resident::new(self, c, tokens, &mut pass)?;
         }
         if let Some(gpu) = &mut self.resident {
-            let mut last = gpu.forward(c, tokens, pos, &self.attention, self.post_eps, pass)?;
-            rms(&mut last, &self.final_norm, self.attention.eps, 0.);
-            return Ok(last);
+            let mut rows = gpu.forward(c, tokens, pos, &self.attention, self.post_eps, &mut pass, all_rows)?;
+            for row in &mut rows {
+                rms(row, &self.final_norm, self.attention.eps, 0.);
+            }
+            return Ok((rows, std::mem::take(&mut pass.captured)));
+        }
+        if all_rows || capture_layers.is_some() {
+            return Err("Muse Glimmer speculation requires resident 4-bit Metal weights".into());
         }
         drop(pass);
-        self.forward_reference(c, tokens, pos)
+        Ok((vec![self.forward_reference(c, tokens, pos)?], Vec::new()))
     }
 
     pub(crate) fn can_rewind(&self, pos: usize) -> bool {
@@ -286,6 +320,7 @@ impl Attention {
 
 // Three 64-row GEMM blocks fit in the shared Metal staging buffer.
 const TILE: usize = 192;
+const HIDDEN: usize = 6656;
 
 // A ring can replay the prefix at any position whose causal window is still intact.
 // The first overwritten slot permanently advances this lower bound, even after a rewind.
@@ -303,6 +338,14 @@ struct MetalLayer {
     theta: f32,
 }
 
+#[repr(C)]
+struct Capture {
+    slots: *const u32,
+    stride: u32,
+    buffer: *mut c_void,
+    rows: *const *mut f32,
+}
+
 unsafe extern "C" {
     fn emlx_muse_wait(pending: *mut c_void, error: *mut c_char, capacity: usize) -> bool;
     fn emlx_muse_forward(
@@ -312,6 +355,8 @@ unsafe extern "C" {
         n: usize,
         input: *const f32,
         last: *mut f32,
+        capture: Capture,
+        all_rows: bool,
         pos: u32,
         m: u32,
         eps: f32,
@@ -329,6 +374,11 @@ struct TilePass {
     input: Vec<f32>,
     command: *mut c_void,
     submitted: usize,
+    capture_slots: Vec<u32>,
+    capture_stride: usize,
+    skip_capture: usize,
+    capture_buffer: Option<Arc<Slab>>,
+    captured: Vec<Vec<f32>>,
 }
 
 impl Drop for TilePass {
@@ -342,6 +392,19 @@ impl Drop for TilePass {
 }
 
 impl TilePass {
+    fn new(c: &Checkpoint, depth: usize, tokens: usize, layers: &[usize]) -> Result<Self, String> {
+        let mut pass = Self::default();
+        if layers.is_empty() { return Ok(pass); }
+        pass.capture_slots = capture_slots(depth, layers)?;
+        pass.capture_stride = layers.len() * HIDDEN;
+        // DFlash2 keeps a 2048-position window. The scheduler accounts for
+        // omitted prompt positions via Session::skip_context.
+        pass.skip_capture = tokens.saturating_sub(2048);
+        let bytes = tokens.min(TILE) * pass.capture_stride * size_of::<f32>();
+        pass.capture_buffer = Some(c.gpu()?.alloc_slab(bytes).ok_or("cannot allocate Muse DFlash2 captures")?);
+        Ok(pass)
+    }
+
     fn run(
         &mut self,
         c: &Checkpoint,
@@ -373,16 +436,35 @@ impl TilePass {
             }
             std::ptr::null()
         };
-        let (pending, dst) = match last {
+        let skip = self.skip_capture.min(tokens.len());
+        let buffer = self.capture_buffer.as_ref().filter(|_| skip < tokens.len());
+        let mut row_ptrs = Vec::new();
+        let (pending, dst, all_rows) = match last {
             Some(row) => {
-                assert_eq!(row.len(), 6656);
-                (std::ptr::null_mut(), row.as_mut_ptr())
+                assert!(row.len() == HIDDEN || row.len() == HIDDEN * tokens.len());
+                self.skip_capture -= skip;
+                if buffer.is_some() {
+                    row_ptrs.resize(skip, std::ptr::null_mut());
+                    for _ in &tokens[skip..] {
+                        let mut capture = vec![0.; self.capture_stride];
+                        row_ptrs.push(capture.as_mut_ptr());
+                        self.captured.push(capture);
+                    }
+                }
+                (std::ptr::null_mut(), row.as_mut_ptr(), row.len() > HIDDEN)
             }
-            None => (&mut self.command as *mut _, std::ptr::null_mut()),
+            None => (&mut self.command as *mut _, std::ptr::null_mut(), false),
         };
         let block = &layers[self.submitted..];
+        let capture = Capture {
+            slots: if buffer.is_some() { self.capture_slots[self.submitted..].as_ptr() } else { std::ptr::null() },
+            stride: self.capture_stride as u32,
+            buffer: buffer.map_or(std::ptr::null_mut(), |buf| buf.handle_ptr()),
+            rows: row_ptrs.as_ptr(),
+        };
         // SAFETY: new() validated all matrix dimensions. Input is copied before
-        // returning. Only the synchronous final pass writes to the host row.
+        // returning. Only the synchronous final pass writes host rows. The
+        // capture slab outlives all asynchronous passes and is reused per tile.
         let ok = unsafe {
             emlx_muse_forward(
                 c.gpu()?.handle_ptr(),
@@ -391,6 +473,8 @@ impl TilePass {
                 block.len(),
                 src,
                 dst,
+                capture,
+                all_rows,
                 pos as u32,
                 tokens.len() as u32,
                 a.eps,
@@ -406,6 +490,17 @@ impl TilePass {
         self.submitted = if pending.is_null() { 0 } else { layers.len() };
         Ok(())
     }
+}
+
+// One-based indices reserve zero for layers whose residual is not requested.
+fn capture_slots(depth: usize, layers: &[usize]) -> Result<Vec<u32>, String> {
+    let mut slots = vec![0; depth];
+    for (i, &layer) in layers.iter().enumerate() {
+        let slot = slots.get_mut(layer).ok_or("invalid Muse DFlash2 capture layer")?;
+        if *slot != 0 { return Err("duplicate Muse DFlash2 capture layer".into()); }
+        *slot = (i + 1) as u32;
+    }
+    Ok(slots)
 }
 
 struct Resident {
@@ -424,14 +519,7 @@ impl Resident {
         pass: &mut TilePass,
     ) -> Result<Option<Self>, String> {
         let a = &model.attention;
-        if (a.heads, a.kv_heads, a.d, model.final_norm.len()) != (32, 2, 128, 6656)
-            || model.limit > 8192
-            || c.shared_budget() < 14 << 30
-            || !c.supports_resident_projections()
-            || c.target_quant().is_some()
-            || model.layers.iter().any(|l| l.mlp.is_routed())
-            || !c.gpu()?.prefill_supported()
-        {
+        if !model.can_verify(c) {
             return Ok(None);
         }
         let mut layers = Vec::new();
@@ -503,12 +591,13 @@ impl Resident {
         mut pos: usize,
         a: &Attention,
         post_eps: f32,
-        mut pass: TilePass,
-    ) -> Result<Vec<f32>, String> {
+        pass: &mut TilePass,
+        all_rows: bool,
+    ) -> Result<Vec<Vec<f32>>, String> {
         if c.shared_identity() != self.checkpoint {
             return Err("Muse Glimmer checkpoint cache changed during decoding".into());
         }
-        let mut last = vec![0.; 6656];
+        let mut last = vec![0.; HIDDEN * if all_rows { tokens.len() } else { 1 }];
         for tile in tokens.chunks(TILE) {
             if crate::interrupted() {
                 return Err("interrupted".into());
@@ -520,13 +609,26 @@ impl Resident {
             self.rewind_floor =
                 self.rewind_floor.max(rewind_floor(pos, layer.window as usize, layer.slots as usize));
         }
-        Ok(last)
+        // The ring has one extra TILE, so any accepted prefix (including
+        // just the anchor) remains valid after a speculative verification.
+        if last.len() == HIDDEN {
+            Ok(vec![last])
+        } else {
+            Ok(last.chunks_exact(HIDDEN).map(<[f32]>::to_vec).collect())
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_indices_preserve_draft_order() {
+        assert_eq!(capture_slots(5, &[4, 0, 3]).unwrap(), [2, 0, 0, 3, 1]);
+        assert!(capture_slots(5, &[0, 0]).is_err());
+        assert!(capture_slots(5, &[5]).is_err());
+    }
 
     #[test]
     fn rewind_requires_an_intact_causal_window() {
@@ -563,11 +665,15 @@ mod tests {
             let mut short = MuseGlimmer::new(&c, 512).unwrap();
             short.layers.truncate(5);
             let before = c.metal_waits();
-            let cold = short.forward_chunk(&c, &ids, 0).unwrap();
+            let (mut h, features) = short.forward_capturing(&c, &ids, 0, Some(&[0, 4]), false).unwrap();
+            let cold = h.pop().unwrap();
             assert_eq!(c.metal_waits() - before, 2);
             let next = short.forward_chunk(&c, &tokens[..1], TILE).unwrap();
             let before = c.metal_waits();
-            assert_eq!(short.forward_chunk(&c, &ids, 0).unwrap(), cold);
+            let (warm, replay) = short.forward_capturing(&c, &ids, 0, Some(&[0, 4]), false).unwrap();
+            assert_eq!(warm[0], cold);
+            assert_eq!(features.len(), TILE);
+            assert!(features == replay);
             assert_eq!(c.metal_waits() - before, 1);
             assert_eq!(short.forward_chunk(&c, &tokens[..1], TILE).unwrap(), next);
             let mut reference = MuseGlimmer::new(&c, 512).unwrap();
@@ -600,6 +706,35 @@ mod tests {
         let y = reference.forward_reference(&c, &ids, 0).unwrap();
         compare(&x, &y);
         assert!(!gpu.can_rewind(9));
+
+        // Verify a full proposal crossing both a physical KV wrap in layer
+        // zero and a change of attention split count in the second layer.
+        let mut batch = MuseGlimmer::new(&c, 512).unwrap();
+        let mut serial = MuseGlimmer::new(&c, 512).unwrap();
+        let start = TILE + 4;
+        for model in [&mut batch, &mut serial] {
+            model.layers.truncate(2);
+            model.layers[0].cache.window = 7;
+            model.forward_chunk(&c, &ids[..start], 0).unwrap();
+        }
+        let (rows, captures) = batch.forward_capturing(&c, &tokens[..16], start, Some(&[1, 0]), true).unwrap();
+        assert_eq!(rows.len(), 16);
+        assert_eq!(captures.len(), 16);
+        assert!(batch.can_rewind(start + 1));
+        for i in 0..16 {
+            let (one, features) =
+                serial.forward_capturing(&c, &tokens[i..=i], start + i, Some(&[1, 0]), false).unwrap();
+            assert!(rows[i] == one[0], "hidden state mismatch at {i}");
+            assert!(captures[i] == features[0], "capture mismatch at {i}");
+            let mut last = captures[i][..HIDDEN].to_vec();
+            rms(&mut last, &batch.final_norm, batch.attention.eps, 0.);
+            assert!(last == rows[i]);
+        }
+        // All but the anchor are discarded. Overwrite the rejected suffix.
+        let replacement = &tokens[3..4];
+        let x = batch.forward_chunk(&c, replacement, start + 1).unwrap();
+        let y = serial.forward_chunk(&c, replacement, start + 1).unwrap();
+        assert!(x == y);
         assert!(gpu.can_rewind(10));
         let x = gpu.forward_chunk(&c, &ids[10..11], 10).unwrap();
         let mut reference = MuseGlimmer::new(&c, 512).unwrap();

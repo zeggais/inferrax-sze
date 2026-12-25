@@ -2,7 +2,8 @@
 kernel void muse_norm(device const float4 *src [[buffer(0)]],
                       device const float4 *weight [[buffer(1)]],
                       device float4 *dst [[buffer(2)]],
-                      constant float2 &params [[buffer(3)]],
+                      constant float4 &params [[buffer(3)]],
+                      device float4 *capture [[buffer(4)]],
                       uint row [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
@@ -18,7 +19,9 @@ kernel void muse_norm(device const float4 *src [[buffer(0)]],
     float inv = rsqrt(simd_sum(lane < 8 ? partial[lane] : 0.0f) / 6656.0f + params.x);
     for (uint i = tid; i < n; i += 256) {
         float4 v = src[i] * inv * (1.0f + weight[i]);
-        dst[i] = params.y != 0 ? dst[i] + v : v;
+        if (params.y != 0) v += dst[i];
+        dst[i] = v;
+        if (params.z != 0) capture[row * uint(params.z) + i] = v;
     }
 }
 

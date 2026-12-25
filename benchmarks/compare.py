@@ -20,6 +20,7 @@ Examples:
   # Muse Glimmer 1.5: native greedy chat, one warmup then three measured requests
   cargo build --release --locked --example muse_bench
   python3 benchmarks/compare.py muse --model scratch/Muse-Glimmer-1.5
+  python3 benchmarks/compare.py muse --draft /path/to/Muse-DFlash2 --draft-format int4 --lookahead 5
 
   # Optional llama.cpp GGUF comparison (any OpenAI-compatible llama-server build)
   python3 benchmarks/compare.py llama \
@@ -75,9 +76,14 @@ def vm_pressure() -> int | None:
 
 def muse_summary(result: dict) -> dict:
     warm = [row for row in result["trials"] if row["phase"] == "warm"]
-    for metric in ("ttft_ms", "first_text_ms", "elapsed_ms", "decode_tok_s"):
+    metrics = ["ttft_ms", "first_text_ms", "elapsed_ms", "decode_tok_s"]
+    if "draft_format" in result:
+        metrics.extend(("decode_rounds", "draft_calls", "draft_total_ms", "avg_draft_ms",
+                        "drafted_tokens", "ingest_tokens", "verified", "accepted", "accept_rate", "replayed"))
+    for metric in metrics:
         values = [row[metric] for row in warm if row[metric] is not None]
-        result[f"median_{metric}"] = round(median(values), 1) if values else None
+        digits = 4 if metric == "accept_rate" else 1
+        result[f"median_{metric}"] = round(median(values), digits) if values else None
     return result
 
 
@@ -460,6 +466,9 @@ def main() -> int:
     p_muse.add_argument("--prompt", default=CHAT_PROMPT)
     p_muse.add_argument("--trials", type=int, default=3, help="measured requests after one warmup")
     p_muse.add_argument("--max-tokens", type=int, default=128, help="output budget including reasoning")
+    p_muse.add_argument("--draft", help="DFlash2 checkpoint to verify against greedy Muse output")
+    p_muse.add_argument("--draft-format", help="DFlash2 weight format (default: int4)")
+    p_muse.add_argument("--lookahead", type=int, help="maximum draft tokens per step (default: up to 5)")
 
     p_ll = sub.add_parser("llama", help="Benchmark llama.cpp llama-server on a GGUF checkpoint")
     p_ll.add_argument("--llama-server", required=True)
@@ -510,13 +519,18 @@ def main() -> int:
     elif args.cmd == "muse":
         if args.trials < 1 or args.max_tokens < 1:
             p_muse.error("--trials and --max-tokens must be positive")
+        if args.draft is None and (args.draft_format is not None or args.lookahead is not None):
+            p_muse.error("--draft-format and --lookahead require --draft")
+        if args.lookahead is not None and not 1 <= args.lookahead <= 7:
+            p_muse.error("--lookahead must be between 1 and 7")
         if not Path(args.muse_bin).is_file():
             p_muse.error(f"{args.muse_bin} missing. Run cargo build --release --locked --example muse_bench")
-        res = subprocess.run(
-            [args.muse_bin, args.model, str(args.trials), str(args.max_tokens), args.prompt],
-            stdout=subprocess.PIPE,
-            text=True,
-        )
+        cmd = [args.muse_bin, args.model, str(args.trials), str(args.max_tokens), args.prompt]
+        if args.draft is not None:
+            cmd.extend(["--draft", args.draft, "--draft-format", args.draft_format or "int4"])
+            if args.lookahead is not None:
+                cmd.extend(["--lookahead", str(args.lookahead)])
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
         if res.returncode:
             return res.returncode
         out["results"].append(muse_summary(json.loads(res.stdout)))

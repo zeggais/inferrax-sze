@@ -227,7 +227,7 @@ impl<'a> Scheduler<'a> {
         // when the core admits a request, never for the whole waiting queue.
         let mut decoder = checkpoint.decoder_with_max_model_len(max_model_len)?;
         if lookahead >= Qwen4::BATCH_ROWS || (lookahead != 0 && !decoder.can_verify()) {
-            return Err("lookahead requires resident Qwen4 or Mistral5 attention and at most fifteen drafts".into());
+            return Err("lookahead requires resident Qwen4, Mistral5 or Muse Glimmer attention and at most fifteen drafts".into());
         }
         let builtin_mtp = dflash.is_none() && lookahead > 0 && decoder.has_builtin_mtp();
         let vocab = decoder.vocab_size() as u32;
@@ -390,10 +390,11 @@ impl<'a> Scheduler<'a> {
                     }
                     continue;
                 }
-                // A KV-only model can reuse a matching prefix even if the chat
-                // template strips reasoning. Keep one input to produce fresh logits.
+                // Rewinding just the target would leave the DFlash2 session
+                // without the accepted prefix's features. Strict extensions
+                // above retain both sessions and are safe for speculation.
                 let reuse = lcp.min(tokens.len() - 1);
-                if e.decoder.can_rewind_kv(reuse) {
+                if self.dflash.is_none() && e.decoder.can_rewind_kv(reuse) {
                     if best.is_none_or(|(_, bl, _)| reuse > bl) {
                         best = Some((idx, reuse, None));
                     }
