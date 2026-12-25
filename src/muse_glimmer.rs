@@ -325,7 +325,8 @@ const HIDDEN: usize = 6656;
 // A ring can replay the prefix at any position whose causal window is still intact.
 // The first overwritten slot permanently advances this lower bound, even after a rewind.
 fn rewind_floor(end: usize, window: usize, slots: usize) -> usize {
-    if end > slots { end - slots + window } else { 0 }
+    // The next query supplies its own key, so only window - 1 older keys are needed.
+    if end > slots { end - slots + window - 1 } else { 0 }
 }
 
 #[repr(C)]
@@ -634,8 +635,8 @@ mod tests {
     fn rewind_requires_an_intact_causal_window() {
         assert_eq!(rewind_floor(8192, 8192, 8192), 0);
         assert_eq!(rewind_floor(2048 + TILE, 2048, 2048 + TILE), 0);
-        assert_eq!(rewind_floor(2048 + TILE + 1, 2048, 2048 + TILE), 2049);
-        assert_eq!(rewind_floor(4000, 2048, 2048 + TILE), 4000 - TILE);
+        assert_eq!(rewind_floor(2048 + TILE + 1, 2048, 2048 + TILE), 2048);
+        assert_eq!(rewind_floor(4000, 2048, 2048 + TILE), 4000 - TILE - 1);
     }
 
     #[test]
@@ -705,7 +706,7 @@ mod tests {
         let x = gpu.forward_chunk(&c, &ids, 0).unwrap();
         let y = reference.forward_reference(&c, &ids, 0).unwrap();
         compare(&x, &y);
-        assert!(!gpu.can_rewind(9));
+        assert!(!gpu.can_rewind(8));
 
         // Verify a full proposal crossing both a physical KV wrap in layer
         // zero and a change of attention split count in the second layer.
@@ -735,14 +736,15 @@ mod tests {
         let x = batch.forward_chunk(&c, replacement, start + 1).unwrap();
         let y = serial.forward_chunk(&c, replacement, start + 1).unwrap();
         assert!(x == y);
-        assert!(gpu.can_rewind(10));
-        let x = gpu.forward_chunk(&c, &ids[10..11], 10).unwrap();
+        // Keys 0..3 have been overwritten. Query 9 still has all six prior keys.
+        assert!(gpu.can_rewind(9));
+        let x = gpu.forward_chunk(&c, replacement, 9).unwrap();
         let mut reference = MuseGlimmer::new(&c, 512).unwrap();
         reference.layers.truncate(2);
         reference.layers[0].cache.window = 7;
-        let y = reference.forward_reference(&c, &ids[..11], 0).unwrap();
+        let y = reference.forward_reference(&c, &[&ids[..9], replacement].concat(), 0).unwrap();
         compare(&x, &y);
-        assert!(!gpu.can_rewind(9));
+        assert!(!gpu.can_rewind(8));
     }
 
     #[test]

@@ -59,7 +59,7 @@ pub struct ServerConfig {
     pub default_thinking: String,
     /// Number of finished GPU decoder states kept warm for multi-turn prefix cache hits (`0` disables).
     pub prefix_cache_entries: usize,
-    /// Store GQA KV caches in FP16 (`half`, 2x smaller & faster at long context) instead of FP32.
+    /// Store GQA KV caches in FP16 where supported. Muse always uses FP32.
     pub kv_fp16: bool,
     /// Optional target-model weight quantization format (`--quant` / `--model-format`).
     pub target_quant: Option<QuantFormat>,
@@ -306,8 +306,12 @@ struct ChatTokenizer {
 
 impl ChatTokenizer {
     fn load(model_dir: &Path, model_type: &str, eos_ids: Vec<u32>) -> Result<Self, String> {
-        let mut tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))
+        let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))
             .map_err(|e| format!("tokenizer.json: {e}"))?;
+        Self::from_tokenizer(tokenizer, model_type, eos_ids)
+    }
+
+    fn from_tokenizer(mut tokenizer: Tokenizer, model_type: &str, eos_ids: Vec<u32>) -> Result<Self, String> {
         tokenizer.with_padding(None);
         tokenizer
             .with_truncation(None)
@@ -906,15 +910,6 @@ fn muse_prompt(messages: &[ChatMessage], effort: &str, extra_sys: &str) -> Resul
     Ok(prompt)
 }
 
-// Generation starts just after the assistant role. Keep incomplete headers, self
-// and commentary messages out of both the response and user stop-string matching.
-fn muse_answer(decoded: &str) -> &str {
-    decoded.split("<|eom|>").find_map(|msg| {
-        msg.strip_prefix("<|start|>assistant").unwrap_or(msg)
-            .strip_prefix(" to=user<|message|>")
-    }).unwrap_or_default()
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ToolSpec {
     name: String,
@@ -1192,9 +1187,19 @@ struct StreamParser {
     mode: ParseMode,
     think_close: &'static str,
     tool_buf: String,
-    template: Option<TemplateKind>,
+    format: StreamFormat,
     call_seq: u64,
     req_tag: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamFormat {
+    Plain,
+    Tagged,
+    MuseHeader,
+    MuseHidden,
+    MuseAnswer,
+    MuseDone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1228,18 +1233,14 @@ impl StreamParser {
             },
             think_close: initial_think_close.unwrap_or("</think>"),
             tool_buf: String::new(),
-            template,
+            format: match template {
+                None => StreamFormat::Plain,
+                Some(TemplateKind::MuseGlimmer) => StreamFormat::MuseHeader,
+                Some(_) => StreamFormat::Tagged,
+            },
             call_seq: 0,
             req_tag,
         }
-    }
-
-    fn decoded_text(&self, tok: &ChatTokenizer) -> Result<String, String> {
-        let decoded = tok.decode_ids(&self.all_ids)?;
-        if self.template == Some(TemplateKind::MuseGlimmer) {
-            return Ok(muse_answer(&decoded).to_owned());
-        }
-        Ok(decoded)
     }
 
     fn next_call_id(&mut self) -> String {
@@ -1253,8 +1254,40 @@ impl StreamParser {
         id: u32,
         out: &mut Vec<OutputChunk>,
     ) -> Result<bool, String> {
+        // Only control IDs delimit Muse messages. Ordinary tokens can spell
+        // the same markers in quoted text, including inside private messages.
+        match self.format {
+            StreamFormat::MuseHeader => {
+                if tok.tokenizer.token_to_id("<|message|>") == Some(id) {
+                    // The initial assistant role is already in the prompt.
+                    let user = match self.all_ids.split_first() {
+                        Some((&first, rest)) if tok.tokenizer.token_to_id("<|start|>") == Some(first) => {
+                            tok.decode_ids(rest)? == "assistant to=user"
+                        }
+                        _ => tok.decode_ids(&self.all_ids)? == " to=user",
+                    };
+                    self.all_ids.clear();
+                    self.format = if user { StreamFormat::MuseAnswer } else { StreamFormat::MuseHidden };
+                } else {
+                    self.all_ids.push(id);
+                }
+                return Ok(false);
+            }
+            StreamFormat::MuseHidden => {
+                if tok.tokenizer.token_to_id("<|eom|>") == Some(id) {
+                    self.format = StreamFormat::MuseHeader;
+                }
+                return Ok(false);
+            }
+            StreamFormat::MuseAnswer if tok.tokenizer.token_to_id("<|eom|>") == Some(id) => {
+                self.format = StreamFormat::MuseDone;
+                return Ok(false);
+            }
+            StreamFormat::MuseDone => return Ok(false),
+            _ => {}
+        }
         self.all_ids.push(id);
-        let decoded = self.decoded_text(tok)?;
+        let decoded = tok.decode_ids(&self.all_ids)?;
         if decoded.len() > self.emitted_bytes {
             let delta = &decoded[self.emitted_bytes..];
             // Hold back trailing U+FFFD replacement bytes until the next token finishes UTF-8.
@@ -1278,8 +1311,8 @@ impl StreamParser {
     }
 
     fn finish(&mut self, tok: &ChatTokenizer, out: &mut Vec<OutputChunk>) -> Result<(), String> {
-        if !self.all_ids.is_empty() {
-            let decoded = self.decoded_text(tok)?;
+        if !self.all_ids.is_empty() && self.format != StreamFormat::MuseHeader {
+            let decoded = tok.decode_ids(&self.all_ids)?;
             if decoded.len() > self.emitted_bytes {
                 self.pending_text.push_str(&decoded[self.emitted_bytes..]);
                 self.emitted_bytes = decoded.len();
@@ -1329,7 +1362,7 @@ impl StreamParser {
     }
 
     fn process_segment(&mut self, text: &str, eof: bool, out: &mut Vec<OutputChunk>) {
-        if matches!(self.template, None | Some(TemplateKind::MuseGlimmer)) {
+        if self.format != StreamFormat::Tagged {
             if !text.is_empty() {
                 out.push(OutputChunk::Text(text.to_owned()));
             }
@@ -2313,6 +2346,14 @@ impl Server {
 
     pub fn template_name(&self) -> &'static str {
         self.shared.tokenizer.kind.name()
+    }
+
+    pub fn kv_cache_format(&self) -> &'static str {
+        if self.shared.config.kv_fp16 && self.shared.tokenizer.kind != TemplateKind::MuseGlimmer {
+            "fp16"
+        } else {
+            "fp32"
+        }
     }
 
     /// Run the HTTP accept loop until [`shutdown_handle`](Self::shutdown_handle) is set.
@@ -4854,17 +4895,46 @@ mod tests {
     }
 
     #[test]
-    fn muse_chat_only_returns_the_user_message() {
-        let prefix = concat!(
-            " to=self<|message|>plan<|eom|>",
-            "<|start|>assistant to=commentary<|message|>update<|eom|>",
-            "<|start|>assistant to=user<|message|>"
-        );
+    fn muse_stream_only_returns_the_user_message() {
+        let tokenizer = Tokenizer::from_bytes(json!({
+            "version": "1.0", "decoder": {"type": "Fuse"},
+            "model": {"type": "WordLevel", "unk_token": "?", "vocab": {
+                "?": 0, "<|begin_of_text|>": 1, "<|start|>": 2, "<|message|>": 3,
+                "<|eom|>": 4, "<|eot|>": 5, "assistant": 6, " to=self": 7,
+                " to=commentary": 8, " to=user": 9, "<|": 10, "eom|>": 11,
+                "private": 12, "café": 13, "STOP": 14, "message|>": 15
+            }}
+        }).to_string()).unwrap();
+        let tok = ChatTokenizer::from_tokenizer(tokenizer, "muse_glimmer_text", vec![5]).unwrap();
+        let parse = |pieces: &[&str]| {
+            let mut parser = StreamParser::new("1".into(), vec!["STOP".into()], None, Some(tok.kind));
+            let mut out = Vec::new();
+            for piece in pieces {
+                let id = tok.tokenizer.token_to_id(piece).unwrap();
+                if parser.push_token(&tok, id, &mut out).unwrap() { break; }
+            }
+            parser.finish(&tok, &mut out).unwrap();
+            out.into_iter().map(|chunk| match chunk {
+                OutputChunk::Text(s) => s,
+                _ => panic!("unexpected Muse delta"),
+            }).collect::<String>()
+        };
+        let prefix = [
+            " to=self", "<|message|>", "STOP", "<|eom|>",
+            "<|start|>", "assistant", " to=commentary", "<|message|>", "STOP", "<|eom|>",
+            "<|start|>", "assistant", " to=user", "<|message|>",
+        ];
         for i in 0..=prefix.len() {
-            assert_eq!(muse_answer(&prefix[..i]), "");
+            assert_eq!(parse(&prefix[..i]), "");
         }
-        assert_eq!(muse_answer(&format!("{prefix}café<|eom|>")), "café");
-        assert_eq!(muse_answer(" to=user<|message|>Paris"), "Paris");
+        assert_eq!(parse(&[&prefix[..], &["café", "STOP", "private"]].concat()), "café");
+        assert_eq!(parse(&[" to=user", "<|message|>", "café", "<|eom|>", "private"]), "café");
+        // A quoted end marker and user header inside a private message.
+        assert_eq!(parse(&[
+            " to=self", "<|message|>", "<|", "eom|>", "<|start|>", "assistant", " to=user", "<|message|>", "private",
+        ]), "");
+        assert_eq!(parse(&[" to=user", "<|", "message|>", "private"]), "");
+        assert_eq!(parse(&[" to=user", "<|message|>", "café", "<|", "eom|>", "café"]), "café<|eom|>café");
     }
 
     #[test]
